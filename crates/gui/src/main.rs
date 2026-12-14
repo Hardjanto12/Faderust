@@ -1187,6 +1187,22 @@ impl App {
         ) else {
             return;
         };
+        let maximized = win_maximized(self.hwnd);
+        if maximized != self.prefs.win_max {
+            faderust_core::log::write(if maximized {
+                "Fenster gemerkt: maximiert"
+            } else {
+                "Fenster gemerkt: nicht maximiert"
+            });
+            let mut prefs = self.prefs.clone();
+            prefs.win_max = maximized;
+            shell::save_prefs(&self.dir, &prefs);
+            self.prefs = prefs;
+        }
+        // A maximised window has the screen's size, not the one to go back to.
+        if maximized {
+            return;
+        }
         let win = Some([pos.x, pos.y, size.width, size.height]);
         if self.restore.is_none() {
             if let Some(px) = win_rect(self.hwnd) {
@@ -1838,7 +1854,7 @@ impl App {
         if let Some(w) = app.prefs.win {
             app.size_keep = Some(Size::new(w[2], w[3]));
         }
-        let (main_id, open) = window::open(main_window(app.prefs.win));
+        let (main_id, open) = window::open(main_window(app.prefs.win, app.prefs.win_max));
         app.win_id = Some(main_id);
         let mut tasks = vec![app.open(dialog), open.map(|id| Message::WinId(Some(id)))];
         if hide_closed(app.hide_after) {
@@ -2168,7 +2184,7 @@ impl App {
             }
             Message::Hwnd(h) => {
                 self.hwnd = h;
-                if let Some(rect) = self.prefs.win_px {
+                if let (Some(rect), false) = (self.prefs.win_px, self.prefs.win_max) {
                     if px_on_screen(rect) {
                         faderust_core::log::write(&format!(
                             "Fenster setzen (Pixel): {},{} {}x{}",
@@ -5490,6 +5506,20 @@ fn win_rect(h: u64) -> Option<[i32; 4]> {
     (rect[2] >= 200 && rect[3] >= 200).then_some(rect)
 }
 
+/// Whether the main window is maximised.
+#[cfg(windows)]
+fn win_maximized(h: u64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+    // SAFETY: a plain query on the handle iced gave us.
+    h != 0 && unsafe { IsZoomed(HWND(h as usize as *mut std::ffi::c_void)).as_bool() }
+}
+
+#[cfg(not(windows))]
+fn win_maximized(_: u64) -> bool {
+    false
+}
+
 #[cfg(windows)]
 fn set_win_rect(h: u64, r: [i32; 4]) {
     use windows::Win32::Foundation::HWND;
@@ -5558,7 +5588,7 @@ fn window_on_screen(w: [f32; 4]) -> bool {
 }
 
 /// The main window. The title bar is drawn by the app; closing goes to the tray.
-fn main_window(saved: Option<[f32; 4]>) -> window::Settings {
+fn main_window(saved: Option<[f32; 4]>, maximized: bool) -> window::Settings {
     let minimized = std::env::args().any(|a| a == shell::MINIMIZED_ARG);
     let kept = saved.filter(|w| window_on_screen(*w));
     if saved.is_some() && kept.is_none() {
@@ -5575,6 +5605,7 @@ fn main_window(saved: Option<[f32; 4]>) -> window::Settings {
         min_size: Some(Size::new(480.0, 420.0)),
         icon: window::icon::from_file_data(LOGO, None).ok(),
         decorations: false,
+        maximized,
         visible: !minimized,
         exit_on_close_request: false,
         ..window::Settings::default()
