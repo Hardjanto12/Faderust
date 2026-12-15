@@ -305,6 +305,9 @@ pub struct App {
     popup_id: Option<window::Id>,
     /// The settings dialog in a window of its own.
     dialog_win: Option<window::Id>,
+    /// Whether the main / dialog window is maximised (for the button's symbol).
+    max_main: bool,
+    max_dialog: bool,
     /// Its width, so the navigation can shrink to icons when it is narrow.
     dialog_w: f32,
     /// Picture of the desk with the areas marked on it.
@@ -639,6 +642,7 @@ pub enum Message {
     LogAction(iced::widget::text_editor::Action),
     /// The window got another size (logical).
     Resized(window::Id, Size),
+    Maxed(window::Id, bool),
     Moved(window::Id, Point),
     /// The window lost focus (closes the tray popup).
     Unfocused(window::Id),
@@ -1732,6 +1736,8 @@ impl App {
             mini_prev: None,
             popup_id: None,
             dialog_win: None,
+            max_main: false,
+            max_dialog: false,
             dialog_w: 1400.0,
             popup_at: None,
             popup_hid_main: false,
@@ -2307,7 +2313,18 @@ impl App {
                     self.win_dirty = Some(Instant::now());
                 }
             }
+            Message::Maxed(id, max) => {
+                if Some(id) == self.win_id {
+                    self.max_main = max;
+                } else if Some(id) == self.dialog_win {
+                    self.max_dialog = max;
+                }
+            }
             Message::Resized(id, size) => {
+                if Some(id) == self.win_id || Some(id) == self.dialog_win {
+                    self.jobs
+                        .push(window::is_maximized(id).map(move |m| Message::Maxed(id, m)));
+                }
                 if Some(id) == self.dialog_win && size.width >= 200.0 {
                     self.dialog_w = size.width;
                 }
@@ -3792,7 +3809,11 @@ impl App {
                     }
                 ),
                 win(
-                    icons::Glyph::WinMax,
+                    if (dialog && self.max_dialog) || (!dialog && self.max_main) {
+                        icons::Glyph::WinRestore
+                    } else {
+                        icons::Glyph::WinMax
+                    },
                     false,
                     if dialog {
                         Message::DialogMax
