@@ -350,6 +350,10 @@ pub struct App {
     pub autostart: bool,
     /// Recording device that programs pick after "+ Programm-Mikro".
     pub mic_device: Option<String>,
+    /// Last seen change count of the paired network senders.
+    net_ver: u64,
+    /// Why pairing could not start.
+    pub net_error: String,
     pub mic_default: bool,
     /// What is typed in the colour fields of the design dialog.
     pub accent_input: Option<String>,
@@ -524,6 +528,9 @@ pub enum Edit {
     UsbCount(u8),
     UsbRemove,
     UsbRepair,
+    NetPair,
+    NetPairStop,
+    NetUnpair(String),
     Autostart(bool),
     OpenLogFolder,
     CopyLog,
@@ -1711,6 +1718,18 @@ impl App {
         // No settings file yet: the first start, so show the first steps.
         let first_start = !shell::prefs_path(&dir).exists();
         let prefs = shell::load_prefs(&dir);
+        faderust_core::net::pair::load(
+            prefs
+                .net_paired
+                .iter()
+                .map(|p| (p[0].clone(), p[1].clone(), p[2].clone()))
+                .collect(),
+        );
+        faderust_core::net::pair::set_computer(
+            &std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "Faderust".into()),
+        );
         apply_look(&prefs);
         let dialog = std::env::var("FADERUST_DIALOG")
             .ok()
@@ -1770,6 +1789,8 @@ impl App {
             dir,
             autostart: shell::autostart_enabled(),
             mic_device: None,
+            net_ver: 0,
+            net_error: String::new(),
             mic_default: true,
             accent_input: None,
             picker: None,
@@ -2527,6 +2548,21 @@ impl App {
                 }
             }
             Message::Frame(now) => {
+                // A sender was paired or removed: keep the list.
+                let net = faderust_core::net::pair::version();
+                if net != self.net_ver {
+                    self.net_ver = net;
+                    let list: Vec<[String; 3]> = faderust_core::net::pair::export()
+                        .into_iter()
+                        .map(|(t, n, k)| [t, n, k])
+                        .collect();
+                    let mut prefs = self.prefs.clone();
+                    prefs.net_paired = list;
+                    if prefs != self.prefs {
+                        shell::save_prefs(&self.dir, &prefs);
+                        self.prefs = prefs;
+                    }
+                }
                 #[cfg_attr(not(windows), allow(unused_mut))]
                 let mut show = INSTANCE
                     .lock()
@@ -3059,6 +3095,14 @@ impl App {
                     |r| Message::Loaded(Loaded::Done(Then::Usb, r)),
                 ));
             }
+            Edit::NetPair => {
+                self.net_error.clear();
+                if let Err(e) = faderust_core::net::pair::start_pairing() {
+                    self.net_error = format!("{} {e}", i18n::tr("Koppeln nicht möglich:"));
+                }
+            }
+            Edit::NetPairStop => faderust_core::net::pair::stop_pairing(),
+            Edit::NetUnpair(token) => faderust_core::net::pair::unpair(&token),
             Edit::UsbRepair => {
                 self.usb_busy = true;
                 self.dialog_error.clear();
