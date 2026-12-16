@@ -1,13 +1,11 @@
 //! The window of `faderust-send`: pick a computer, pair once with its code,
 //! pick the microphone, press start.
 
-use cpal::traits::HostTrait;
-use cpal::Device;
 use iced::widget::{button, column, pick_list, row, text, text_input};
 use iced::{Color, Element, Length, Task, Theme};
 
 use crate::link::{self, Found};
-use crate::{device_name, open};
+use crate::{open, pick, sources};
 
 /// What the window shows and does.
 #[derive(Default)]
@@ -68,11 +66,8 @@ fn theme(_: &Sender) -> Theme {
 
 fn boot() -> (Sender, Task<Message>) {
     let host = cpal::default_host();
-    let devices: Vec<String> = host
-        .input_devices()
-        .map(|list| list.map(|d| device_name(&d)).collect())
-        .unwrap_or_default();
-    let device = host.default_input_device().map(|d| device_name(&d));
+    let devices: Vec<String> = sources(&host).into_iter().map(|s| s.label).collect();
+    let device = pick(&host, None).ok().map(|s| s.label);
     let state = Sender {
         devices,
         device,
@@ -189,17 +184,12 @@ fn start(s: &mut Sender) -> Task<Message> {
 
 fn begin(s: &mut Sender, found: Found, token: String, key: String) -> Task<Message> {
     let host = cpal::default_host();
-    let Some(device): Option<Device> = s
-        .device
-        .as_deref()
-        .and_then(|name| host.input_devices().ok()?.find(|d| device_name(d) == name))
-        .or_else(|| host.default_input_device())
-    else {
-        s.status = "Kein Eingangsgerät gefunden.".into();
+    let Ok(source) = pick(&host, s.device.as_deref()) else {
+        s.status = "Keine Tonquelle gefunden.".into();
         return Task::none();
     };
     let addr = std::net::SocketAddr::new(found.ip, faderust_engine::net::PORT);
-    match open(&device, addr, token, key) {
+    match open(&source, addr, token, key) {
         Ok((stream, errors)) => {
             s.stream = Some(stream);
             s.generation += 1;

@@ -66,17 +66,68 @@ pub(crate) fn device_name(d: &Device) -> String {
         .unwrap_or_else(|_| "?".into())
 }
 
-pub(crate) fn pick(host: &cpal::Host, wanted: Option<&str>) -> Result<Device, String> {
+/// Something to send: the computer's own sound (loopback on an output device,
+/// or a "monitor" input on Linux), or another input such as a microphone.
+pub(crate) struct Source {
+    pub label: String,
+    pub device: Device,
+    pub loopback: bool,
+}
+
+/// The list the window and `--list` show: only the computer's own sound.
+/// Windows: the output devices, read in loopback. Linux: the "monitor"
+/// inputs. Microphones are left out on purpose.
+pub(crate) fn sources(host: &cpal::Host) -> Vec<Source> {
+    let mut out = Vec::new();
+    if cfg!(windows) {
+        if let Ok(outputs) = host.output_devices() {
+            for d in outputs {
+                out.push(Source {
+                    label: format!("Computer-Audio: {}", device_name(&d)),
+                    device: d,
+                    loopback: true,
+                });
+            }
+        }
+    }
+    if let Ok(inputs) = host.input_devices() {
+        for d in inputs {
+            let name = device_name(&d);
+            if name.to_lowercase().contains("monitor") {
+                out.push(Source {
+                    label: format!("Computer-Audio: {name}"),
+                    device: d,
+                    loopback: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The source named by `wanted` (a part of its label), or the default output.
+pub(crate) fn pick(host: &cpal::Host, wanted: Option<&str>) -> Result<Source, String> {
+    let all = sources(host);
     match wanted {
-        None => host
-            .default_input_device()
-            .ok_or_else(|| "no default input device (see --list)".to_string()),
+        None => {
+            let default = host.default_output_device().map(|d| device_name(&d));
+            let by_default =
+                |s: &Source| s.loopback && default.as_deref().is_some_and(|n| s.label.ends_with(n));
+            let pos = all
+                .iter()
+                .position(by_default)
+                .or_else(|| {
+                    all.iter()
+                        .position(|s| s.label.starts_with("Computer-Audio"))
+                })
+                .ok_or_else(|| "no computer audio device found (see --list)".to_string())?;
+            Ok(all.into_iter().nth(pos).expect("position is in range"))
+        }
         Some(part) => {
             let part = part.to_lowercase();
-            host.input_devices()
-                .map_err(|e| e.to_string())?
-                .find(|d| device_name(d).to_lowercase().contains(&part))
-                .ok_or_else(|| format!("no input device matches \"{part}\" (see --list)"))
+            all.into_iter()
+                .find(|s| s.label.to_lowercase().contains(&part))
+                .ok_or_else(|| format!("no source matches \"{part}\" (see --list)"))
         }
     }
 }
@@ -201,18 +252,18 @@ fn run() -> Result<(), String> {
     let args = parse_args(std::env::args().skip(1))?;
     let host = cpal::default_host();
     if args.list {
-        for d in host.input_devices().map_err(|e| e.to_string())? {
-            println!("{}", device_name(&d));
+        for s in sources(&host) {
+            println!("{}", s.label);
         }
         return Ok(());
     }
     // Where the sound goes, and under which stream name (the pairing token).
     let (addr, token, key) = connect(&args)?;
-    let device = pick(&host, args.device.as_deref())?;
-    let (stream, errors) = open(&device, addr, token, key)?;
+    let source = pick(&host, args.device.as_deref())?;
+    let (stream, errors) = open(&source, addr, token, key)?;
     println!(
         "Sending \"{}\" to {addr}. Press Ctrl+C to stop.",
-        device_name(&device)
+        source.label
     );
     // The stream runs on its own thread; here only its errors are waited for.
     match errors.recv() {
@@ -227,7 +278,7 @@ fn run() -> Result<(), String> {
 /// Starts sending `device` to `addr` under the stream name `token`. The
 /// stream runs until it is dropped; errors come back on the receiver.
 pub(crate) fn open(
-    device: &Device,
+    source: &Source,
     addr: std::net::SocketAddr,
     token: String,
     key_hex: String,
@@ -237,7 +288,14 @@ pub(crate) fn open(
         .ok_or("the saved pairing has no valid key: pair again")?;
     let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     socket.connect(addr).map_err(|e| e.to_string())?;
-    let supported = device.default_input_config().map_err(|e| e.to_string())?;
+    let device = &source.device;
+    // Computer sound is read from an output device in loopback (Windows).
+    let supported = if source.loopback {
+        device.default_output_config()
+    } else {
+        device.default_input_config()
+    }
+    .map_err(|e| e.to_string())?;
     let rate = supported.sample_rate();
     let device_channels = supported.channels();
     let channels = usize::from(device_channels.min(2));
