@@ -9,7 +9,7 @@
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 /// Size of a VBAN header (see `net::parse`).
@@ -26,17 +26,23 @@ pub struct Keys {
 
 /// Derives the keys from the shared secret of one pairing.
 pub fn keys(shared: &[u8]) -> Keys {
-    let hk = Hkdf::<Sha256>::new(None, shared);
-    let mut out = Keys {
-        confirm: [0; 32],
-        token: [0; 32],
-        audio: [0; 32],
-    };
-    // Fixed-size outputs well below the HKDF limit: these cannot fail.
-    let _ = hk.expand(b"faderust confirm", &mut out.confirm);
-    let _ = hk.expand(b"faderust token", &mut out.token);
-    let _ = hk.expand(b"faderust audio", &mut out.audio);
-    out
+    Keys {
+        confirm: derive(shared, LABEL_CONFIRM),
+        token: derive(shared, LABEL_TOKEN),
+        audio: derive(shared, LABEL_AUDIO),
+    }
+}
+
+/// Domain separation: one key per purpose, each the HMAC of its label.
+const LABEL_CONFIRM: &[u8] = b"faderust confirm";
+const LABEL_TOKEN: &[u8] = b"faderust token";
+const LABEL_AUDIO: &[u8] = b"faderust audio";
+
+fn derive(shared: &[u8], label: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(shared)
+        .unwrap_or_else(|_| unreachable!("HMAC takes keys of any length"));
+    mac.update(label);
+    mac.finalize().into_bytes().into()
 }
 
 fn random_nonce() -> Option<[u8; NONCE]> {
