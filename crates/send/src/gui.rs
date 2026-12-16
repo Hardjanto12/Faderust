@@ -4,7 +4,7 @@
 use cpal::traits::HostTrait;
 use cpal::Device;
 use iced::widget::{button, column, pick_list, row, text, text_input};
-use iced::{Element, Length, Task};
+use iced::{Color, Element, Length, Task, Theme};
 
 use crate::link::{self, Found};
 use crate::{device_name, open};
@@ -18,6 +18,8 @@ pub struct Sender {
     saved: Vec<(String, String, String)>,
     computer: Option<String>,
     code: String,
+    /// An address typed by hand (optional), searched in addition.
+    address: String,
     searching: bool,
     stream: Option<cpal::Stream>,
     /// Counts the streams started, so the end of an old one is ignored.
@@ -32,6 +34,7 @@ pub enum Message {
     Device(String),
     Computer(String),
     Code(String),
+    Address(String),
     Start,
     Paired(Result<(String, String, String), String>),
     Stop,
@@ -41,9 +44,26 @@ pub enum Message {
 pub fn run() -> Result<(), String> {
     iced::application(boot, update, view)
         .title("Faderust Sender")
-        .window_size((440.0, 340.0))
+        .theme(theme)
+        .window_size((440.0, 400.0))
         .run()
         .map_err(|e| e.to_string())
+}
+
+/// The Faderust look: black ground, orange accent, signal green for "ok".
+fn theme(_: &Sender) -> Theme {
+    let rgb = |r: u8, g: u8, b: u8| Color::from_rgb8(r, g, b);
+    Theme::custom(
+        "Faderust".to_string(),
+        iced::theme::Palette {
+            background: Color::BLACK,
+            text: rgb(236, 238, 241),
+            primary: rgb(0xff, 0x8a, 0x1f),
+            success: rgb(0x00, 0xe6, 0x76),
+            warning: rgb(226, 177, 60),
+            danger: rgb(224, 82, 75),
+        },
+    )
 }
 
 fn boot() -> (Sender, Task<Message>) {
@@ -68,7 +88,12 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
     match m {
         Message::Search => {
             s.searching = true;
-            Task::perform(async { link::search(None) }, Message::Searched)
+            let extra = s.address.trim().parse::<std::net::IpAddr>().ok();
+            Task::perform(async move { link::search(extra) }, Message::Searched)
+        }
+        Message::Address(a) => {
+            s.address = a;
+            Task::none()
         }
         Message::Searched(res) => {
             s.searching = false;
@@ -231,6 +256,16 @@ fn view(s: &Sender) -> Element<'_, Message> {
             .align_y(iced::Alignment::Center),
         );
     }
+    body = body.push(
+        row![
+            text("IP").width(90),
+            text_input("z. B. 192.168.1.20", &s.address)
+                .on_input(Message::Address)
+                .width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center),
+    );
     let search = if s.searching {
         text("suche …")
     } else {

@@ -10,7 +10,9 @@ use faderust_engine::net::secure;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 
 /// How long answers to the search are collected.
-const SEARCH: Duration = Duration::from_millis(1500);
+const SEARCH: Duration = Duration::from_millis(3000);
+/// How often the question is asked again during a search.
+const SEND_EVERY: Duration = Duration::from_millis(750);
 const ANSWER: Duration = Duration::from_secs(3);
 
 /// A computer that runs Faderust.
@@ -20,8 +22,21 @@ pub struct Found {
     pub name: String,
 }
 
+/// The IPv4 address this computer uses for the network (no packet is sent).
+fn local_ipv4() -> Option<std::net::Ipv4Addr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(v) if !v.is_unspecified() => Some(v),
+        _ => None,
+    }
+}
+
 /// Asks the whole network (and `extra`, an address given by hand) who runs
-/// Faderust.
+/// Faderust. The question is sent again a few times, since UDP may drop it;
+/// besides the limited broadcast it goes to the broadcast address of the
+/// local /24 network, which some routers and adapters pass on where the
+/// limited one is not.
 pub fn search(extra: Option<IpAddr>) -> Result<Vec<Found>, String> {
     let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     socket.set_broadcast(true).map_err(|e| e.to_string())?;
@@ -29,14 +44,25 @@ pub fn search(extra: Option<IpAddr>) -> Result<Vec<Found>, String> {
         .set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| e.to_string())?;
     let msg = hello();
-    let _ = socket.send_to(msg.as_bytes(), ("255.255.255.255", CONTROL_PORT));
+    let mut targets: Vec<IpAddr> = vec![IpAddr::from([255, 255, 255, 255])];
+    if let Some(v4) = local_ipv4() {
+        let o = v4.octets();
+        targets.push(IpAddr::from([o[0], o[1], o[2], 255]));
+    }
     if let Some(ip) = extra {
-        let _ = socket.send_to(msg.as_bytes(), SocketAddr::new(ip, CONTROL_PORT));
+        targets.push(ip);
     }
     let mut found: Vec<Found> = Vec::new();
     let mut buf = [0u8; 512];
-    let end = Instant::now() + SEARCH;
-    while Instant::now() < end {
+    let start = Instant::now();
+    let mut next_send = start;
+    while start.elapsed() < SEARCH {
+        if Instant::now() >= next_send {
+            for ip in &targets {
+                let _ = socket.send_to(msg.as_bytes(), SocketAddr::new(*ip, CONTROL_PORT));
+            }
+            next_send += SEND_EVERY;
+        }
         let Ok((n, from)) = socket.recv_from(&mut buf) else {
             continue;
         };
