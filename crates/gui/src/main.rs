@@ -635,6 +635,7 @@ pub enum Message {
     WindowClose(window::Id),
     ClosePopup,
     PopupOpened(window::Id),
+    DialogHwnd(u64),
     Minimize,
     ToggleMax,
     Drag,
@@ -1340,7 +1341,10 @@ impl App {
                 let (id, open) = window::open(settings);
                 self.dialog_win = Some(id);
                 self.dialog_w = size.width;
-                open.map(Message::PopupOpened)
+                // Centre it over the main window in real pixels: the logical
+                // position above is wrong on a second monitor or another scale.
+                open.then(move |_| window::raw_id::<Message>(id))
+                    .map(Message::DialogHwnd)
             }
             (None, Some(id)) => {
                 self.dialog_win = None;
@@ -2217,6 +2221,9 @@ impl App {
             }
             Message::PopupAt(screen) => return self.open_popup(screen),
             Message::PopupOpened(_) => {}
+            Message::DialogHwnd(h) => {
+                center_over(self.hwnd, h);
+            }
             Message::ClosePopup => return self.close_popup(),
             Message::WindowClose(id) => {
                 if self.dialog_win == Some(id) {
@@ -5540,6 +5547,44 @@ fn win_maximized(h: u64) -> bool {
 fn win_maximized(_: u64) -> bool {
     false
 }
+
+/// Moves the dialog window to the middle of the main window, in physical
+/// pixels.
+#[cfg(windows)]
+fn center_over(main: u64, dialog: u64) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if main == 0 || dialog == 0 {
+        return;
+    }
+    let m = HWND(main as usize as *mut std::ffi::c_void);
+    let d = HWND(dialog as usize as *mut std::ffi::c_void);
+    let (mut rm, mut rd) = (RECT::default(), RECT::default());
+    // SAFETY: plain queries and a move of our own windows; failures are ignored.
+    unsafe {
+        if IsIconic(m).as_bool()
+            || GetWindowRect(m, &mut rm).is_err()
+            || GetWindowRect(d, &mut rd).is_err()
+        {
+            return;
+        }
+        let (dw, dh) = (rd.right - rd.left, rd.bottom - rd.top);
+        let x = rm.left + ((rm.right - rm.left) - dw) / 2;
+        let y = rm.top + ((rm.bottom - rm.top) - dh) / 2;
+        let _ = SetWindowPos(
+            d,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn center_over(_: u64, _: u64) {}
 
 #[cfg(windows)]
 fn set_win_rect(h: u64, r: [i32; 4]) {
