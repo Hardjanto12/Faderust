@@ -2497,6 +2497,9 @@ impl App {
             }
             Message::Quit => {
                 self.remember_window();
+                // A recording still in its first seconds would otherwise look
+                // like a crash at the next start and be skipped.
+                faderust_core::apps::capture::clean_exit();
                 faderust_core::log::write("Faderust beendet");
                 // A stream that never closes must not keep the process, and
                 // with it the audio devices, alive after Quit.
