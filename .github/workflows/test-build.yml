@@ -135,3 +135,41 @@ jobs:
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.description=Faderust test builds, one tag per branch" \
             "$setup" "$setup.sig"
+
+  # faderust-send's test build: one rolling prerelease "send-test", replaced by
+  # every build of main. The sender offers it when "Testversionen" is on.
+  send-test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: "Linux: ALSA headers"
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      # The build id ends the release name; the sender compares it with its own.
+      - name: Build and pack
+        run: |
+          BUILD="${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+          FADERUST_SEND_BUILD="$BUILD" cargo build --release -p faderust-send
+          mkdir pack && cp target/release/faderust-send pack/
+          tar -czf faderust-send-linux-x86_64.tar.gz -C pack faderust-send
+      - name: Sign the archive
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "Signing key missing"; exit 1; }
+          npx --yes @tauri-apps/cli@2.12.4 signer sign faderust-send-linux-x86_64.tar.gz
+      - name: Publish the rolling test build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete send-test --cleanup-tag --yes 2>/dev/null || true
+          gh release create send-test faderust-send-linux-x86_64.tar.gz faderust-send-linux-x86_64.tar.gz.sig \
+            --prerelease --target "$GITHUB_SHA" \
+            --title "Sender test $BUILD" \
+            --notes "Rolling test build of faderust-send from main. Replaced by every build of main."

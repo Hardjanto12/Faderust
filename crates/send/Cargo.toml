@@ -10,5 +10,8 @@ rust-version.workspace = true
 [dependencies]
 faderust-engine = { path = "../engine" }
 cpal = "0.18"
+base64 = "0.23"
+minisign-verify = "0.3"
+serde_json = "1"
 spake2 = { version = "0.5.0-pre.0", features = ["getrandom"] }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "thread-pool", "x11", "wayland"] }

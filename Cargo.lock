@@ -1328,9 +1328,12 @@ dependencies = [
 name = "faderust-send"
 version = "0.8.10"
 dependencies = [
+ "base64",
  "cpal",
  "faderust-engine",
  "iced",
+ "minisign-verify",
+ "serde_json",
  "spake2",
 ]
 

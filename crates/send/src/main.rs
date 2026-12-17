@@ -16,6 +16,7 @@ use faderust_engine::net::{encode, MAX_PACKET_FRAMES, PORT};
 
 mod gui;
 mod link;
+mod update;
 
 const USAGE: &str = "faderust-send: sends an input device to Faderust on another computer (VBAN)
 

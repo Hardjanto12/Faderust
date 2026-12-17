@@ -1,10 +1,11 @@
 //! The window of `faderust-send`: pick a computer, pair once with its code,
 //! pick the microphone, press start.
 
-use iced::widget::{button, column, pick_list, row, text, text_input};
+use iced::widget::{button, checkbox, column, pick_list, row, text, text_input};
 use iced::{Color, Element, Length, Task, Theme};
 
 use crate::link::{self, Found};
+use crate::update;
 use crate::{open, pick, sources};
 
 /// What the window shows and does.
@@ -23,6 +24,10 @@ pub struct Sender {
     /// Counts the streams started, so the end of an old one is ignored.
     generation: u32,
     status: String,
+    /// A newer sender on offer, and whether a manual check is running.
+    update: Option<update::Update>,
+    checking: bool,
+    test_channel: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -37,13 +42,18 @@ pub enum Message {
     Paired(Result<(String, String, String), String>),
     Stop,
     Ended(u32, String),
+    Check,
+    Checked(Result<Option<update::Update>, String>),
+    TestChannel(bool),
+    Install,
+    Installed(Result<std::path::PathBuf, String>),
 }
 
 pub fn run() -> Result<(), String> {
     iced::application(boot, update, view)
         .title("Faderust Sender")
         .theme(theme)
-        .window_size((440.0, 400.0))
+        .window_size((440.0, 440.0))
         .run()
         .map_err(|e| e.to_string())
 }
@@ -73,10 +83,17 @@ fn boot() -> (Sender, Task<Message>) {
         device,
         saved: link::saved(),
         status: "Suche Faderust im Netz …".into(),
+        test_channel: update::test_channel(),
         searching: true,
         ..Sender::default()
     };
-    (state, Task::done(Message::Search))
+    (
+        state,
+        Task::batch([
+            Task::done(Message::Search),
+            Task::perform(async { update::check() }, Message::Checked),
+        ]),
+    )
 }
 
 fn update(s: &mut Sender, m: Message) -> Task<Message> {
@@ -135,6 +152,62 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
                 Task::none()
             }
         },
+        Message::Check => {
+            s.checking = true;
+            s.status = "Suche nach Updates …".into();
+            Task::perform(async { update::check() }, Message::Checked)
+        }
+        Message::Checked(res) => {
+            let manual = std::mem::take(&mut s.checking);
+            match res {
+                Ok(Some(u)) => {
+                    s.status = format!("Update {} verfügbar.", u.version);
+                    s.update = Some(u);
+                }
+                Ok(None) => {
+                    s.update = None;
+                    if manual {
+                        s.status = "Sender ist aktuell.".into();
+                    }
+                }
+                Err(e) => {
+                    if manual {
+                        s.status = e;
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::TestChannel(on) => {
+            s.test_channel = on;
+            if let Err(e) = update::set_test_channel(on) {
+                s.status = e;
+            }
+            s.update = None;
+            s.checking = true;
+            Task::perform(async { update::check() }, Message::Checked)
+        }
+        Message::Install => {
+            let Some(u) = s.update.clone() else {
+                return Task::none();
+            };
+            // The stream stops: the program starts again with the new version.
+            s.stream = None;
+            s.status = format!("Installiere {} …", u.version);
+            Task::perform(async move { update::install(&u) }, Message::Installed)
+        }
+        Message::Installed(res) => {
+            match res {
+                Ok(exe) => {
+                    if std::process::Command::new(exe).spawn().is_ok() {
+                        std::process::exit(0);
+                    }
+                    s.status = "Update installiert. Bitte faderust-send neu starten.".into();
+                }
+                Err(e) => s.status = e,
+            }
+            Task::none()
+        }
         Message::Stop => {
             s.stream = None;
             s.status = "Gestoppt.".into();
@@ -271,5 +344,19 @@ fn view(s: &Sender) -> Element<'_, Message> {
             .spacing(8),
         )
         .push(text(s.status.clone()).size(14));
+    let update_button = match &s.update {
+        Some(u) => button(text(format!("Installieren {}", u.version))).on_press(Message::Install),
+        None => button("Nach Updates suchen").on_press(Message::Check),
+    };
+    body = body.push(
+        row![
+            update_button,
+            checkbox(s.test_channel)
+                .label("Testversionen")
+                .on_toggle(Message::TestChannel),
+        ]
+        .spacing(16)
+        .align_y(iced::Alignment::Center),
+    );
     body.padding(20).spacing(12).into()
 }
