@@ -5,18 +5,17 @@
 //! faderust-send [--device NAME]            (finds Faderust, asks for the code once)
 //! faderust-send --to 192.168.1.20 [--pair 123456]
 
-use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::process::ExitCode;
-use std::sync::mpsc;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
-use faderust_engine::net::secure;
-use faderust_engine::net::{encode, MAX_PACKET_FRAMES, PORT};
+use faderust_engine::net::PORT;
 
 mod gui;
 mod link;
+mod source;
 mod update;
+
+use source::{open, pick, sources};
 
 const USAGE: &str = "faderust-send: sends an input device to Faderust on another computer (VBAN)
 
@@ -61,146 +60,6 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(out)
 }
 
-pub(crate) fn device_name(d: &Device) -> String {
-    d.description()
-        .map(|d| d.name().to_string())
-        .unwrap_or_else(|_| "?".into())
-}
-
-/// Something to send: the computer's own sound (loopback on an output device,
-/// or a "monitor" input on Linux), or another input such as a microphone.
-pub(crate) struct Source {
-    pub label: String,
-    pub device: Device,
-    pub loopback: bool,
-}
-
-/// The list the window and `--list` show: only the computer's own sound.
-/// Windows: the output devices, read in loopback. Linux: the "monitor"
-/// inputs. Microphones are left out on purpose.
-pub(crate) fn sources(host: &cpal::Host) -> Vec<Source> {
-    let mut out = Vec::new();
-    if cfg!(windows) {
-        if let Ok(outputs) = host.output_devices() {
-            for d in outputs {
-                out.push(Source {
-                    label: format!("Computer-Audio: {}", device_name(&d)),
-                    device: d,
-                    loopback: true,
-                });
-            }
-        }
-    }
-    if let Ok(inputs) = host.input_devices() {
-        for d in inputs {
-            let name = device_name(&d);
-            if name.to_lowercase().contains("monitor") {
-                out.push(Source {
-                    label: format!("Computer-Audio: {name}"),
-                    device: d,
-                    loopback: false,
-                });
-            }
-        }
-    }
-    out
-}
-
-/// The source named by `wanted` (a part of its label), or the default output.
-pub(crate) fn pick(host: &cpal::Host, wanted: Option<&str>) -> Result<Source, String> {
-    let all = sources(host);
-    match wanted {
-        None => {
-            let default = host.default_output_device().map(|d| device_name(&d));
-            let by_default =
-                |s: &Source| s.loopback && default.as_deref().is_some_and(|n| s.label.ends_with(n));
-            let pos = all
-                .iter()
-                .position(by_default)
-                .or_else(|| {
-                    all.iter()
-                        .position(|s| s.label.starts_with("Computer-Audio"))
-                })
-                .ok_or_else(|| "no computer audio device found (see --list)".to_string())?;
-            Ok(all.into_iter().nth(pos).expect("position is in range"))
-        }
-        Some(part) => {
-            let part = part.to_lowercase();
-            all.into_iter()
-                .find(|s| s.label.to_lowercase().contains(&part))
-                .ok_or_else(|| format!("no source matches \"{part}\" (see --list)"))
-        }
-    }
-}
-
-/// Keeps what the device delivers until a packet is full, then sends it.
-struct Packer {
-    socket: UdpSocket,
-    key: [u8; 32],
-    name: String,
-    rate: u32,
-    channels: usize,
-    pending: Vec<i16>,
-    counter: u32,
-}
-
-impl Packer {
-    fn push(&mut self, samples: &[i16]) {
-        self.pending.extend_from_slice(samples);
-        let size = MAX_PACKET_FRAMES * self.channels;
-        while self.pending.len() >= size {
-            if let Some(p) = encode(
-                &self.name,
-                self.counter,
-                self.rate,
-                self.channels,
-                &self.pending[..size],
-            ) {
-                // Sealed with the pairing's key; a lost packet is a gap, not retried.
-                if let Some(sealed) = secure::seal_packet(&self.key, &p) {
-                    let _ = self.socket.send(&sealed);
-                }
-            }
-            self.counter = self.counter.wrapping_add(1);
-            self.pending.drain(..size);
-        }
-    }
-}
-
-pub(crate) fn start<T>(
-    device: &Device,
-    config: StreamConfig,
-    mut packer: Packer,
-    errors: mpsc::Sender<String>,
-) -> Result<cpal::Stream, String>
-where
-    T: SizedSample,
-    i16: FromSample<T>,
-{
-    let device_channels = config.channels as usize;
-    let sent = packer.channels;
-    let mut scratch: Vec<i16> = Vec::new();
-    device
-        .build_input_stream::<T, _, _>(
-            config,
-            move |data: &[T], _| {
-                scratch.clear();
-                // Mono stays mono, everything else is cut to the first two channels.
-                for frame in data.chunks_exact(device_channels) {
-                    scratch.extend(frame[..sent].iter().map(|s| i16::from_sample(*s)));
-                }
-                packer.push(&scratch);
-            },
-            move |e: cpal::Error| {
-                let _ = errors.send(e.to_string());
-            },
-            None,
-        )
-        .map_err(|e| e.to_string())
-}
-
-/// Finds the Faderust computer and the pairing for it; pairs when there is
-/// none yet. Returns the address of the audio port and the token.
 pub(crate) fn connect(args: &Args) -> Result<(std::net::SocketAddr, String, String), String> {
     let given: Option<(IpAddr, u16)> = match &args.to {
         None => None,
@@ -274,59 +133,6 @@ fn run() -> Result<(), String> {
             Ok(())
         }
     }
-}
-
-/// Starts sending `device` to `addr` under the stream name `token`. The
-/// stream runs until it is dropped; errors come back on the receiver.
-pub(crate) fn open(
-    source: &Source,
-    addr: std::net::SocketAddr,
-    token: String,
-    key_hex: String,
-) -> Result<(cpal::Stream, mpsc::Receiver<String>), String> {
-    let key: [u8; 32] = secure::from_hex(&key_hex)
-        .and_then(|k| k.try_into().ok())
-        .ok_or("the saved pairing has no valid key: pair again")?;
-    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-    socket.connect(addr).map_err(|e| e.to_string())?;
-    let device = &source.device;
-    // Computer sound is read from an output device in loopback (Windows).
-    let supported = if source.loopback {
-        device.default_output_config()
-    } else {
-        device.default_input_config()
-    }
-    .map_err(|e| e.to_string())?;
-    let rate = supported.sample_rate();
-    let device_channels = supported.channels();
-    let channels = usize::from(device_channels.min(2));
-    let config = StreamConfig {
-        channels: device_channels,
-        sample_rate: rate,
-        buffer_size: cpal::BufferSize::Default,
-    };
-    let packer = Packer {
-        socket,
-        key,
-        name: token,
-        rate,
-        channels,
-        pending: Vec::new(),
-        counter: 0,
-    };
-    if encode("", 0, rate, channels, &vec![0; channels]).is_none() {
-        return Err(format!("the sample rate {rate} Hz has no VBAN index"));
-    }
-    let (tx, rx) = mpsc::channel();
-    let stream = match supported.sample_format() {
-        SampleFormat::F32 => start::<f32>(device, config, packer, tx),
-        SampleFormat::I16 => start::<i16>(device, config, packer, tx),
-        SampleFormat::I32 => start::<i32>(device, config, packer, tx),
-        SampleFormat::U16 => start::<u16>(device, config, packer, tx),
-        other => Err(format!("unsupported sample format {other:?}")),
-    }?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, rx))
 }
 
 fn main() -> ExitCode {

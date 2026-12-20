@@ -1,12 +1,30 @@
-//! The window of `faderust-send`: pick a computer, pair once with its code,
-//! pick the microphone, press start.
+//! The window of `faderust-send`: pick the sound, pick the computer, pair once
+//! with its code, press start.
 
-use iced::widget::{button, checkbox, column, pick_list, row, text, text_input};
-use iced::{Color, Element, Length, Task, Theme};
+use std::time::Duration;
+
+use iced::widget::{
+    button, checkbox, column, container, pick_list, progress_bar, row, space, text, text_input,
+};
+use iced::{Color, Element, Length, Subscription, Task, Theme};
 
 use crate::link::{self, Found};
+use crate::source::{open, pick, sources, Running};
 use crate::update;
-use crate::{open, pick, sources};
+
+const ORANGE: Color = Color::from_rgb(1.0, 0.541, 0.122);
+const GREEN: Color = Color::from_rgb(0.0, 0.902, 0.463);
+const RED: Color = Color::from_rgb(0.878, 0.322, 0.294);
+const MUTED: Color = Color::from_rgb(0.62, 0.65, 0.69);
+
+/// How the status line is coloured.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    #[default]
+    Info,
+    Good,
+    Bad,
+}
 
 /// What the window shows and does.
 #[derive(Default)]
@@ -20,14 +38,36 @@ pub struct Sender {
     /// An address typed by hand (optional), searched in addition.
     address: String,
     searching: bool,
-    stream: Option<cpal::Stream>,
+    stream: Option<Running>,
+    /// What the sound was like a moment ago, 0.0..=1.0 (for the level bar).
+    level: f32,
     /// Counts the streams started, so the end of an old one is ignored.
     generation: u32,
     status: String,
+    tone: Tone,
     /// A newer sender on offer, and whether a manual check is running.
     update: Option<update::Update>,
     checking: bool,
     test_channel: bool,
+}
+
+impl Sender {
+    fn say(&mut self, tone: Tone, text: impl Into<String>) {
+        self.tone = tone;
+        self.status = text.into();
+    }
+
+    /// Reads the list of sounds again and keeps the choice if it is still there.
+    fn refresh_devices(&mut self) {
+        let host = cpal::default_host();
+        self.devices = sources(&host).into_iter().map(|s| s.label).collect();
+        let keep = self
+            .device
+            .as_ref()
+            .filter(|d| self.devices.contains(d))
+            .cloned();
+        self.device = keep.or_else(|| self.devices.first().cloned());
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +82,7 @@ pub enum Message {
     Paired(Result<(String, String, String), String>),
     Stop,
     Ended(u32, String),
+    Tick,
     Check,
     Checked(Result<Option<update::Update>, String>),
     TestChannel(bool),
@@ -53,7 +94,8 @@ pub fn run() -> Result<(), String> {
     iced::application(boot, update, view)
         .title("Faderust Sender")
         .theme(theme)
-        .window_size((440.0, 440.0))
+        .subscription(subscription)
+        .window_size((460.0, 600.0))
         .run()
         .map_err(|e| e.to_string())
 }
@@ -66,31 +108,53 @@ fn theme(_: &Sender) -> Theme {
         iced::theme::Palette {
             background: Color::BLACK,
             text: rgb(236, 238, 241),
-            primary: rgb(0xff, 0x8a, 0x1f),
-            success: rgb(0x00, 0xe6, 0x76),
+            primary: ORANGE,
+            success: GREEN,
             warning: rgb(226, 177, 60),
-            danger: rgb(224, 82, 75),
+            danger: RED,
         },
     )
 }
 
+/// The level bar is read a few times a second while sending.
+fn subscription(s: &Sender) -> Subscription<Message> {
+    if s.stream.is_some() {
+        Subscription::run(ticks)
+    } else {
+        Subscription::none()
+    }
+}
+
+/// A tick every 60 ms. iced's own timer needs an async runtime this program
+/// does not carry, so a small thread counts the time.
+fn ticks() -> impl iced::futures::Stream<Item = Message> {
+    use iced::futures::{SinkExt, StreamExt};
+    iced::stream::channel(1, async |mut out| {
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<()>();
+        std::thread::spawn(move || {
+            while tx.unbounded_send(()).is_ok() {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        while rx.next().await.is_some() {
+            let _ = out.send(Message::Tick).await;
+        }
+    })
+}
+
 fn boot() -> (Sender, Task<Message>) {
-    let host = cpal::default_host();
-    let devices: Vec<String> = sources(&host).into_iter().map(|s| s.label).collect();
-    let device = pick(&host, None).ok().map(|s| s.label);
-    let state = Sender {
-        devices,
-        device,
+    let mut state = Sender {
         saved: link::saved(),
-        status: "Suche Faderust im Netz …".into(),
         test_channel: update::test_channel(),
         searching: true,
         ..Sender::default()
     };
+    state.refresh_devices();
+    state.say(Tone::Info, "Suche Faderust im Netz …");
     (
         state,
         Task::batch([
-            Task::done(Message::Search),
+            Task::perform(async { link::search(None) }, Message::Searched),
             Task::perform(async { update::check() }, Message::Checked),
         ]),
     )
@@ -100,6 +164,8 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
     match m {
         Message::Search => {
             s.searching = true;
+            s.refresh_devices();
+            s.say(Tone::Info, "Suche Faderust im Netz …");
             let extra = s.address.trim().parse::<std::net::IpAddr>().ok();
             Task::perform(async move { link::search(extra) }, Message::Searched)
         }
@@ -111,18 +177,25 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
             s.searching = false;
             match res {
                 Ok(found) => {
-                    s.status = if found.is_empty() {
-                        "Faderust nicht gefunden. Ist der Netzwerk-Eingang dort eingerichtet?"
-                            .into()
+                    if found.is_empty() {
+                        s.say(
+                            Tone::Bad,
+                            "Faderust nicht gefunden. In Faderust den Netzwerk-Eingang \
+                             einrichten, Firewall (UDP 6981) prüfen oder die IP eintragen.",
+                        );
                     } else {
-                        "Bereit.".into()
-                    };
-                    if s.computer.is_none() {
-                        s.computer = found.first().map(|f| f.name.clone());
+                        s.say(Tone::Good, "Faderust gefunden.");
                     }
+                    // Keep the chosen computer if it answered again.
+                    let keep = s
+                        .computer
+                        .as_ref()
+                        .filter(|c| found.iter().any(|f| &f.name == *c))
+                        .cloned();
+                    s.computer = keep.or_else(|| found.first().map(|f| f.name.clone()));
                     s.found = found;
                 }
-                Err(e) => s.status = e,
+                Err(e) => s.say(Tone::Bad, e),
             }
             Task::none()
         }
@@ -144,35 +217,42 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
                 let _ = link::save(&computer, &token, &key);
                 s.saved = link::saved();
                 s.code.clear();
-                s.status = format!("Gekoppelt mit \"{computer}\".");
                 start(s)
             }
             Err(e) => {
-                s.status = e;
+                s.say(Tone::Bad, e);
                 Task::none()
             }
         },
+        Message::Tick => {
+            if let Some(running) = &s.stream {
+                // Falls slowly, rises at once.
+                let now = running.take_level();
+                s.level = if now > s.level { now } else { s.level * 0.85 };
+            }
+            Task::none()
+        }
         Message::Check => {
             s.checking = true;
-            s.status = "Suche nach Updates …".into();
+            s.say(Tone::Info, "Suche nach Updates …");
             Task::perform(async { update::check() }, Message::Checked)
         }
         Message::Checked(res) => {
             let manual = std::mem::take(&mut s.checking);
             match res {
                 Ok(Some(u)) => {
-                    s.status = format!("Update {} verfügbar.", u.version);
+                    s.say(Tone::Good, format!("Update {} verfügbar.", u.version));
                     s.update = Some(u);
                 }
                 Ok(None) => {
                     s.update = None;
                     if manual {
-                        s.status = "Sender ist aktuell.".into();
+                        s.say(Tone::Good, "Der Sender ist aktuell.");
                     }
                 }
                 Err(e) => {
                     if manual {
-                        s.status = e;
+                        s.say(Tone::Bad, e);
                     }
                 }
             }
@@ -181,7 +261,7 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
         Message::TestChannel(on) => {
             s.test_channel = on;
             if let Err(e) = update::set_test_channel(on) {
-                s.status = e;
+                s.say(Tone::Bad, e);
             }
             s.update = None;
             s.checking = true;
@@ -191,9 +271,9 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
             let Some(u) = s.update.clone() else {
                 return Task::none();
             };
-            // The stream stops: the program starts again with the new version.
+            // The sound stops: the program starts again with the new version.
             s.stream = None;
-            s.status = format!("Installiere {} …", u.version);
+            s.say(Tone::Info, format!("Installiere {} …", u.version));
             Task::perform(async move { update::install(&u) }, Message::Installed)
         }
         Message::Installed(res) => {
@@ -202,25 +282,30 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
                     if std::process::Command::new(exe).spawn().is_ok() {
                         std::process::exit(0);
                     }
-                    s.status = "Update installiert. Bitte faderust-send neu starten.".into();
+                    s.say(
+                        Tone::Good,
+                        "Update installiert. Bitte faderust-send neu starten.",
+                    );
                 }
-                Err(e) => s.status = e,
+                Err(e) => s.say(Tone::Bad, e),
             }
             Task::none()
         }
         Message::Stop => {
             s.stream = None;
-            s.status = "Gestoppt.".into();
+            s.level = 0.0;
+            s.say(Tone::Info, "Gestoppt.");
             Task::none()
         }
         Message::Ended(gen, e) => {
             if gen == s.generation {
                 s.stream = None;
-                s.status = if e.is_empty() {
-                    "Gestoppt.".into()
+                s.level = 0.0;
+                if e.is_empty() {
+                    s.say(Tone::Info, "Gestoppt.");
                 } else {
-                    format!("Gestoppt: {e}")
-                };
+                    s.say(Tone::Bad, format!("Gestoppt: {e}"));
+                }
             }
             Task::none()
         }
@@ -230,22 +315,25 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
 /// Starts sending: with the saved pairing at once, otherwise pairs first.
 fn start(s: &mut Sender) -> Task<Message> {
     let Some(computer) = s.computer.clone() else {
-        s.status = "Kein Rechner gewählt.".into();
+        s.say(Tone::Bad, "Kein Rechner gewählt. Erst suchen.");
         return Task::none();
     };
     let Some(found) = s.found.iter().find(|f| f.name == computer).cloned() else {
-        s.status = "Der Rechner antwortet nicht. Erneut suchen?".into();
+        s.say(Tone::Bad, "Der Rechner antwortet nicht. Erneut suchen?");
         return Task::none();
     };
     if let Some((_, token, key)) = s.saved.iter().find(|(c, _, _)| *c == computer).cloned() {
         return begin(s, found, token, key);
     }
     if s.code.len() != 6 {
-        s.status = format!("Koppeln: Code von \"{computer}\" eingeben (6 Ziffern).");
+        s.say(
+            Tone::Bad,
+            format!("Koppeln: Code von \"{computer}\" eingeben (6 Ziffern)."),
+        );
         return Task::none();
     }
     let code = s.code.clone();
-    s.status = "Koppeln …".into();
+    s.say(Tone::Info, "Koppeln …");
     Task::perform(
         async move {
             let (token, key) = link::pair(found.ip, &computer, &code, &link::own_name())?;
@@ -258,15 +346,16 @@ fn start(s: &mut Sender) -> Task<Message> {
 fn begin(s: &mut Sender, found: Found, token: String, key: String) -> Task<Message> {
     let host = cpal::default_host();
     let Ok(source) = pick(&host, s.device.as_deref()) else {
-        s.status = "Keine Tonquelle gefunden.".into();
+        s.say(Tone::Bad, "Keine Tonquelle gefunden.");
         return Task::none();
     };
     let addr = std::net::SocketAddr::new(found.ip, faderust_engine::net::PORT);
     match open(&source, addr, token, key) {
-        Ok((stream, errors)) => {
-            s.stream = Some(stream);
+        Ok((running, errors)) => {
+            s.stream = Some(running);
             s.generation += 1;
-            s.status = format!("Sendet an \"{}\".", found.name);
+            s.level = 0.0;
+            s.say(Tone::Good, format!("Sendet an \"{}\".", found.name));
             let gen = s.generation;
             Task::perform(
                 async move { (gen, errors.recv().unwrap_or_default()) },
@@ -274,89 +363,157 @@ fn begin(s: &mut Sender, found: Found, token: String, key: String) -> Task<Messa
             )
         }
         Err(e) => {
-            s.status = e;
+            s.say(Tone::Bad, e);
             Task::none()
         }
     }
 }
 
+/// A dark card with a small heading.
+fn card<'a>(title: &'a str, body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(
+        column![text(title).size(12).color(MUTED), body.into()]
+            .spacing(10)
+            .width(Length::Fill),
+    )
+    .padding(14)
+    .width(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Color::from_rgb8(18, 19, 22).into()),
+        border: iced::Border {
+            color: Color::from_rgb8(46, 49, 56),
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
 fn view(s: &Sender) -> Element<'_, Message> {
+    let sending = s.stream.is_some();
     let computers: Vec<String> = s.found.iter().map(|f| f.name.clone()).collect();
-    let stream_button = if s.stream.is_some() {
-        button("Stopp").on_press(Message::Stop)
-    } else {
-        button("Start").on_press(Message::Start)
-    };
-    let need_code = s
-        .computer
-        .as_ref()
-        .is_some_and(|c| !s.saved.iter().any(|(n, _, _)| n == c));
-    let mut body = column![
-        text("Ton an Faderust senden").size(20),
-        row![
-            text("Mikrofon").width(90),
-            pick_list(s.devices.clone(), s.device.clone(), Message::Device).width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
-        row![
-            text("Rechner").width(90),
-            pick_list(computers, s.computer.clone(), Message::Computer).width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
+    let need_code = !sending
+        && s.computer
+            .as_ref()
+            .is_some_and(|c| !s.saved.iter().any(|(n, _, _)| n == c));
+
+    let header = row![
+        text("Faderust").size(26).color(ORANGE),
+        text("Sender").size(26).color(MUTED),
+        space::horizontal(),
+        text(format!("v{}", env!("CARGO_PKG_VERSION")))
+            .size(12)
+            .color(MUTED),
     ]
-    .spacing(12);
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+
+    let mut source = column![
+        pick_list(s.devices.clone(), s.device.clone(), Message::Device)
+            .placeholder("Kein Ausgang gefunden")
+            .width(Length::Fill)
+    ]
+    .spacing(10);
+    if sending {
+        // The bar shows that sound is going out, like the LEDs in Faderust.
+        source = source.push(progress_bar(0.0..=1.0, s.level.sqrt()).girth(8).style(
+            |_: &Theme| progress_bar::Style {
+                background: Color::from_rgb8(30, 32, 37).into(),
+                bar: GREEN.into(),
+                border: iced::Border {
+                    radius: 4.0.into(),
+                    ..iced::Border::default()
+                },
+            },
+        ));
+    }
+
+    let dot = |on: bool| text("●").size(14).color(if on { GREEN } else { MUTED });
+    let mut target = column![row![
+        dot(!s.found.is_empty()),
+        pick_list(computers, s.computer.clone(), Message::Computer)
+            .placeholder(if s.searching {
+                "Suche …"
+            } else {
+                "Nichts gefunden"
+            })
+            .width(Length::Fill),
+        button(text(if s.searching { "…" } else { "Suchen" }).size(14))
+            .on_press_maybe((!s.searching).then_some(Message::Search)),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center)]
+    .spacing(10);
     if need_code {
-        body = body.push(
-            row![
-                text("Code").width(90),
-                text_input("6 Ziffern aus Faderust", &s.code)
-                    .on_input(Message::Code)
-                    .width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
+        target = target.push(
+            text_input("Code aus Faderust (6 Ziffern)", &s.code)
+                .on_input(Message::Code)
+                .on_submit(Message::Start)
+                .width(Length::Fill),
         );
     }
-    body = body.push(
-        row![
-            text("IP").width(90),
-            text_input("z. B. 192.168.1.20", &s.address)
-                .on_input(Message::Address)
-                .width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
-    );
-    let search = if s.searching {
-        text("suche …")
-    } else {
-        text("")
-    };
-    body = body
-        .push(
-            row![
-                stream_button,
-                button("Erneut suchen").on_press(Message::Search),
-                search
-            ]
-            .spacing(8),
+    target = target.push(
+        text_input(
+            "IP, falls Faderust nicht gefunden wird (optional)",
+            &s.address,
         )
-        .push(text(s.status.clone()).size(14));
-    let update_button = match &s.update {
-        Some(u) => button(text(format!("Installieren {}", u.version))).on_press(Message::Install),
-        None => button("Nach Updates suchen").on_press(Message::Check),
-    };
-    body = body.push(
-        row![
-            update_button,
-            checkbox(s.test_channel)
-                .label("Testversionen")
-                .on_toggle(Message::TestChannel),
-        ]
-        .spacing(16)
-        .align_y(iced::Alignment::Center),
+        .on_input(Message::Address)
+        .on_submit(Message::Search)
+        .size(13)
+        .width(Length::Fill),
     );
-    body.padding(20).spacing(12).into()
+
+    let go = if sending {
+        button(text("Stopp").size(18).width(Length::Fill).center())
+            .style(button::danger)
+            .on_press(Message::Stop)
+    } else {
+        button(text("Start").size(18).width(Length::Fill).center())
+            .style(button::primary)
+            .on_press_maybe(
+                (s.computer.is_some() && !s.devices.is_empty()).then_some(Message::Start),
+            )
+    }
+    .width(Length::Fill)
+    .padding(10);
+
+    let colour = match s.tone {
+        Tone::Info => MUTED,
+        Tone::Good => GREEN,
+        Tone::Bad => RED,
+    };
+    let status = text(s.status.clone()).size(14).color(colour);
+
+    let update_button = match &s.update {
+        Some(u) => button(text(format!("Installieren {}", u.version)).size(13))
+            .style(button::primary)
+            .on_press(Message::Install),
+        None => button(text("Nach Updates suchen").size(13))
+            .style(button::secondary)
+            .on_press_maybe((!s.checking).then_some(Message::Check)),
+    };
+    let footer = row![
+        update_button,
+        checkbox(s.test_channel)
+            .label("Testversionen")
+            .size(16)
+            .text_size(13)
+            .on_toggle(Message::TestChannel),
+    ]
+    .spacing(16)
+    .align_y(iced::Alignment::Center);
+
+    column![
+        header,
+        card("TON", source),
+        card("FADERUST-RECHNER", target),
+        go,
+        status,
+        space::vertical(),
+        footer,
+    ]
+    .spacing(14)
+    .padding(20)
+    .into()
 }
