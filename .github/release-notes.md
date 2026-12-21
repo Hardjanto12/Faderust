@@ -18,6 +18,9 @@ All features and a guide are in the [README](https://github.com/Niklas970/faderu
 
 ---
 
+<details>
+<summary><b>Deutsch</b> (zum Aufklappen)</summary>
+
 ## Neu in 0.8.10
 
 - **Netzwerk-Ton (Linux und andere Rechner):** Faderust kann Ton von einem anderen Rechner im Heimnetz als Eingang nehmen (Geräte → Verbindungen → „Ton von anderem Rechner“). Auf dem anderen Rechner läuft `faderust-send` (in diesem Release Linux x86_64, aus den Release-Dateien). Einmal mit einem 6-stelligen Code koppeln; der Ton ist verschlüsselt.
@@ -35,3 +38,5 @@ Das Setup `Faderust_*_x64-setup.exe` herunterladen und starten (keine Admin-Rech
 Stream Deck (optional): das Plugin `com.niklas970.faderust.streamDeckPlugin` doppelt anklicken, oder nach dem Update unter Geräte „Plugin aktualisieren“ wählen.
 
 Alle Funktionen und eine Anleitung stehen in der [README](https://github.com/Niklas970/faderust/blob/main/README.de.md). Fehler bitte als [Issue](https://github.com/Niklas970/faderust/issues) melden.
+
+</details>
