@@ -439,7 +439,8 @@ fn begin(s: &mut Sender, found: Found, token: String, key: String) -> Task<Messa
         Ok((running, errors)) => {
             s.stream = Some(running);
             // Pause / play both ways; the sound still goes if this fails.
-            s.listener = key_bytes.and_then(|k| media::Listener::start(token_copy.clone(), k).ok());
+            s.listener = key_bytes
+                .and_then(|k| media::Listener::start(found.ip, token_copy.clone(), k).ok());
             s.peer = key_bytes.map(|k| (found.ip, token_copy, k));
             s.generation += 1;
             s.level = 0.0;

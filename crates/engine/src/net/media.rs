@@ -8,16 +8,18 @@
 //! played again later. The direction is part of what is sealed, so a command
 //! to the sender cannot be turned around and sent to Faderust.
 //!
-//! Faderust answers on its control port ([`super::pair::CONTROL_PORT`]); the
-//! sender listens on [`SENDER_PORT`] while it is sending.
+//! The sender needs no open port: while it sends, it tells Faderust every few
+//! seconds where it listens (`FDR1 LISTEN <token> <hex>`, sent from the very
+//! socket it listens on), and Faderust sends its commands back from its
+//! control port ([`super::pair::CONTROL_PORT`]) to that address. A firewall
+//! sees this as the answer to the sender's own traffic.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::pair::MAGIC;
 use super::secure;
 
-/// UDP port the sender listens on for commands from Faderust.
-pub const SENDER_PORT: u16 = 6982;
+const LISTEN_AAD: &[u8] = b"media listen";
 /// How far a command's time may be from ours (the clocks differ a little).
 const WINDOW_MS: u64 = 10_000;
 
@@ -92,6 +94,44 @@ pub fn parse_message(msg: &str) -> Option<(&str, &str)> {
     Some((token, hex.trim()))
 }
 
+/// The message with which the sender announces where it listens.
+pub fn listen_message(token: &str, key: &[u8; 32]) -> Option<String> {
+    listen_message_at(token, key, now_ms())
+}
+
+fn listen_message_at(token: &str, key: &[u8; 32], at: u64) -> Option<String> {
+    let sealed = secure::seal(key, LISTEN_AAD, format!("{at} LISTEN").as_bytes())?;
+    Some(format!(
+        "{MAGIC} LISTEN {token} {}",
+        secure::to_hex(&sealed)
+    ))
+}
+
+/// Opens an announcement; same rules as [`open`] (fresh, newer than `last`).
+pub fn open_listen(key: &[u8; 32], hex: &str, last: &mut u64) -> bool {
+    open_listen_at(key, hex, last, now_ms())
+}
+
+fn open_listen_at(key: &[u8; 32], hex: &str, last: &mut u64, now: u64) -> bool {
+    let Some(plain) = secure::from_hex(hex).and_then(|c| secure::open(key, LISTEN_AAD, &c)) else {
+        return false;
+    };
+    let Ok(plain) = String::from_utf8(plain) else {
+        return false;
+    };
+    let Some((at, word)) = plain.split_once(' ') else {
+        return false;
+    };
+    let Ok(at) = at.parse::<u64>() else {
+        return false;
+    };
+    if word != "LISTEN" || at.abs_diff(now) > WINDOW_MS || at <= *last {
+        return false;
+    }
+    *last = at;
+    true
+}
+
 /// Opens a command. `last` is the time of the newest command accepted so far
 /// for this pairing; it is moved forward when this one is accepted.
 pub fn open(to: To, key: &[u8; 32], hex: &str, last: &mut u64) -> Option<Cmd> {
@@ -151,6 +191,22 @@ mod tests {
             open_at(To::Sender, &KEY, hex, &mut 0, 5_000),
             Some(Cmd::Play)
         );
+    }
+
+    #[test]
+    fn a_listen_announcement_goes_through_once() {
+        let msg = listen_message_at("tok", &KEY, 1_000_000).unwrap();
+        let hex = msg.rsplit(' ').next().unwrap();
+        let mut last = 0;
+        assert!(open_listen_at(&KEY, hex, &mut last, 1_000_100));
+        assert!(!open_listen_at(&KEY, hex, &mut last, 1_000_200));
+        assert!(!open_listen_at(&[8; 32], hex, &mut 0, 1_000_100));
+        assert!(!open_listen_at(
+            &KEY,
+            hex,
+            &mut 0,
+            1_000_000 + WINDOW_MS + 1
+        ));
     }
 
     #[test]

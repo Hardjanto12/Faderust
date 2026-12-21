@@ -124,7 +124,7 @@ fn run() -> Result<(), String> {
     // Faderust can pause and resume what plays here while the sound runs.
     let _listener = faderust_engine::net::secure::from_hex(&key)
         .and_then(|k| k.try_into().ok())
-        .and_then(|k| media::Listener::start(token.clone(), k).ok());
+        .and_then(|k| media::Listener::start(addr.ip(), token.clone(), k).ok());
     let (stream, errors) = open(&source, addr, token, key)?;
     println!(
         "Sending \"{}\" to {addr}. Press Ctrl+C to stop.",

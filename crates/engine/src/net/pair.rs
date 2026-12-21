@@ -16,7 +16,7 @@
 //! for paired tokens, and only when it is sealed with the pairing's audio key
 //! (see [`super::secure`]).
 
-use std::net::{IpAddr, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -42,8 +42,10 @@ struct Entry {
     token: String,
     name: String,
     key: [u8; 32],
-    /// Where its sound came from last (for media commands to the sender).
-    ip: Option<IpAddr>,
+    /// Where the sender listens for media commands, and when it said so.
+    listener: Option<(SocketAddr, Instant)>,
+    /// Time of the newest announcement accepted from it.
+    listen_seen: u64,
     /// Time of the newest media command accepted from it.
     media_seen: u64,
 }
@@ -106,7 +108,8 @@ pub fn load(list: Vec<(String, String, String)>) {
                 token,
                 name,
                 key,
-                ip: None,
+                listener: None,
+                listen_seen: 0,
                 media_seen: 0,
             })
         })
@@ -142,13 +145,6 @@ pub fn version() -> u64 {
     VERSION.load(SeqCst)
 }
 
-/// Notes where the sound of a paired stream comes from.
-pub fn note_peer(stream: &str, ip: IpAddr) {
-    if let Some(e) = state().paired.iter_mut().find(|e| e.token == stream) {
-        e.ip = Some(ip);
-    }
-}
-
 type MediaHandler = Arc<dyn Fn(Cmd) + Send + Sync>;
 static MEDIA_HANDLER: Mutex<Option<MediaHandler>> = Mutex::new(None);
 
@@ -158,27 +154,62 @@ pub fn set_media_handler(handler: impl Fn(Cmd) + Send + Sync + 'static) {
     *MEDIA_HANDLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(handler));
 }
 
-/// Asks the paired sender `token` to pause or play. Fails when it has not
-/// sent sound yet (its address is not known) or the message cannot be sent.
+/// How long an announcement of the sender counts.
+const LISTEN_SECS: u64 = 30;
+/// The control socket, to send commands from (so a firewall lets them in).
+static CONTROL: Mutex<Option<UdpSocket>> = Mutex::new(None);
+
+/// Asks the paired sender `token` to pause or play. Fails when the sender has
+/// not announced itself lately (it is not running) or the message cannot be sent.
 pub fn send_media(token: &str, cmd: Cmd) -> Result<(), String> {
-    let (key, ip) = {
+    let (key, to) = {
         let s = state();
         let e = s
             .paired
             .iter()
             .find(|e| e.token == token)
             .ok_or("Sender nicht gekoppelt")?;
-        (
-            e.key,
-            e.ip.ok_or("Der Sender hat noch keinen Ton geschickt")?,
-        )
+        let to = e
+            .listener
+            .filter(|(_, at)| at.elapsed().as_secs() < LISTEN_SECS)
+            .map(|(addr, _)| addr)
+            .ok_or("Der Sender meldet sich nicht (läuft er?)")?;
+        (e.key, to)
     };
     let msg = media::message(To::Sender, token, &key, cmd).ok_or("Verschlüsseln nicht möglich")?;
-    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let socket = CONTROL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .ok_or("Steuer-Port nicht offen")?
+        .try_clone()
+        .map_err(|e| e.to_string())?;
     socket
-        .send_to(msg.as_bytes(), (ip, media::SENDER_PORT))
+        .send_to(msg.as_bytes(), to)
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// A sender says where it listens for media commands. No answer.
+fn register_listener(s: &mut State, msg: &str, from: SocketAddr) {
+    let Some(rest) = msg
+        .trim()
+        .strip_prefix(MAGIC)
+        .map(str::trim_start)
+        .and_then(|r| r.strip_prefix("LISTEN "))
+    else {
+        return;
+    };
+    let Some((token, hex)) = rest.split_once(' ') else {
+        return;
+    };
+    let Some(e) = s.paired.iter_mut().find(|e| e.token == token) else {
+        return;
+    };
+    let key = e.key;
+    if media::open_listen(&key, hex.trim(), &mut e.listen_seen) {
+        e.listener = Some((from, Instant::now()));
+    }
 }
 
 /// A media command from a paired sender; the answer says whether it counted.
@@ -344,7 +375,8 @@ fn answer(s: &mut State, msg: &str) -> Option<String> {
             token,
             name,
             key: keys.audio,
-            ip: None,
+            listener: None,
+            listen_seen: 0,
             media_seen: 0,
         });
         s.code = None;
@@ -370,6 +402,7 @@ pub fn ensure_control() -> Result<(), String> {
         }
     };
     state().error = None;
+    *CONTROL.lock().unwrap_or_else(|e| e.into_inner()) = socket.try_clone().ok();
     thread::Builder::new()
         .name("faderust-pair".into())
         .spawn(move || {
@@ -382,6 +415,10 @@ pub fn ensure_control() -> Result<(), String> {
                 let Ok(msg) = std::str::from_utf8(&buf[..n]) else {
                     continue;
                 };
+                if msg.trim().starts_with("FDR1 LISTEN ") {
+                    register_listener(&mut state(), msg, from);
+                    continue;
+                }
                 let reply = answer(&mut state(), msg);
                 if let Some(r) = reply {
                     let _ = socket.send_to(r.as_bytes(), from);
@@ -511,5 +548,21 @@ mod tests {
         assert_eq!(ask(&mut s, &[1; 32], &token).as_deref(), Some("FDR1 NO"));
         assert_eq!(ask(&mut s, &key, "nobody"), None);
         assert_eq!(SEEN.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn a_sender_is_known_by_its_announcement_only() {
+        let mut s = fresh(Some("123456"));
+        let (token, key) = pair_as(&mut s, "123456", "Laptop").unwrap();
+        let from: SocketAddr = "192.168.1.5:50000".parse().unwrap();
+        let listen = |s: &mut State, key: &[u8; 32], token: &str| {
+            let msg = media::listen_message(token, key).unwrap();
+            register_listener(s, &msg, from);
+            s.paired[0].listener
+        };
+        // A wrong key or an unknown token registers nothing.
+        assert!(listen(&mut s, &[1; 32], &token).is_none());
+        assert!(listen(&mut s, &key, "nobody").is_none());
+        assert_eq!(listen(&mut s, &key, &token).map(|(a, _)| a), Some(from));
     }
 }
