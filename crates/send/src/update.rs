@@ -1,6 +1,7 @@
-//! Updates of faderust-send: looks at the latest release (or the rolling test
-//! build), downloads the Linux archive, checks its minisign signature against
-//! the key of Faderust, replaces this program and starts it again.
+//! Updates of faderust-send: looks at the latest release (or, when switched
+//! on, the test build in the package `faderust-send-test`, as Faderust does),
+//! downloads the Linux archive, checks its minisign signature against the key
+//! of Faderust, replaces this program and starts it again.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,8 +11,13 @@ use base64::Engine as _;
 /// The release signing key, the same one Faderust checks its setup with.
 const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg2QkYyMEVDMUZBNjkzNkEKUldScWs2WWY3Q0MvaHBVK25RbzlRMXBaUXN0NTJPVTcvTW5YTWt4aWNtOFRhdU1vT0pCU0N0R20K";
 const RELEASE_API: &str = "https://api.github.com/repos/Niklas970/faderust/releases/latest";
-/// The rolling test build: one prerelease, replaced by every build of main.
-const TEST_API: &str = "https://api.github.com/repos/Niklas970/faderust/releases/tags/send-test";
+/// Every build of main is pushed to this package (GitHub container registry)
+/// under the tag "main"; a real release deletes the package again.
+const REGISTRY: &str = "https://ghcr.io/v2/niklas970/faderust-send-test";
+const TOKEN_URL: &str =
+    "https://ghcr.io/token?service=ghcr.io&scope=repository:niklas970/faderust-send-test:pull";
+const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+const TEST_TAG: &str = "main";
 const ASSET: &str = "faderust-send-linux-x86_64.tar.gz";
 
 /// A newer sender that can be installed.
@@ -19,8 +25,16 @@ const ASSET: &str = "faderust-send-linux-x86_64.tar.gz";
 pub struct Update {
     /// "0.8.11", or the test build's name.
     pub version: String,
-    url: String,
-    sig_url: String,
+    files: Files,
+}
+
+/// Where the archive and its signature come from.
+#[derive(Debug, Clone)]
+enum Files {
+    /// Assets of a release.
+    Release { url: String, sig_url: String },
+    /// Blobs (by digest) of the test package.
+    Package { archive: String, sig: String },
 }
 
 /// Build id of this program, set by CI for test builds; empty otherwise.
@@ -116,44 +130,117 @@ pub fn check() -> Result<Option<Update>, String> {
         if let Some((url, sig_url)) = asset_urls(&stable) {
             return Ok(Some(Update {
                 version,
-                url,
-                sig_url,
+                files: Files::Release { url, sig_url },
             }));
         }
     }
     if !test_channel() {
         return Ok(None);
     }
-    let Ok(test) = fetch(TEST_API)
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string()))
-    else {
-        return Ok(None);
+    // A test build that cannot be read is not an error: the release is the answer.
+    Ok(check_package().unwrap_or(None))
+}
+
+/// An anonymous pull token of the (public) test package.
+fn registry_token() -> Result<String, String> {
+    let body = fetch(TOKEN_URL)?;
+    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    v["token"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "no registry token".to_string())
+}
+
+/// A GET on the registry with the token (blobs redirect, curl follows).
+fn registry_get(token: &str, path: &str, manifest: bool) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "300",
+        "-H",
+        "User-Agent: faderust-send",
+    ])
+    .args(["-H", &format!("Authorization: Bearer {token}")]);
+    if manifest {
+        cmd.args(["-H", &format!("Accept: {MANIFEST_TYPE}")]);
+    }
+    let out = cmd
+        .arg(format!("{REGISTRY}/{path}"))
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err("Abruf von ghcr.io fehlgeschlagen".into())
+    }
+}
+
+/// What a test build's manifest says: its name, build id and file digests.
+#[derive(Debug, PartialEq, Eq)]
+struct Manifest {
+    name: String,
+    build: String,
+    archive: String,
+    sig: String,
+}
+
+fn parse_manifest(json: &str) -> Result<Manifest, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let layer = |suffix: &str| {
+        v["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|l| {
+                l["annotations"]["org.opencontainers.image.title"]
+                    .as_str()
+                    .is_some_and(|t| t.ends_with(suffix))
+            })
+            .and_then(|l| l["digest"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("test build without {suffix}"))
     };
-    let name = test
-        .get("name")
-        .and_then(|n| n.as_str())
-        .unwrap_or_default()
-        .to_string();
-    // The name ends with the build id, which this program was built with.
-    let same = !own_build().is_empty() && name.ends_with(own_build());
-    if name.is_empty() || same {
+    let note = |k: &str| v["annotations"][k].as_str().unwrap_or("").to_string();
+    Ok(Manifest {
+        name: note("name"),
+        build: note("build"),
+        archive: layer(".tar.gz")?,
+        sig: layer(".tar.gz.sig")?,
+    })
+}
+
+/// The test build of main, if it is not the one running.
+fn check_package() -> Result<Option<Update>, String> {
+    let token = registry_token()?;
+    let json = registry_get(&token, &format!("manifests/{TEST_TAG}"), true)?;
+    let m = parse_manifest(&String::from_utf8_lossy(&json))?;
+    let same = !own_build().is_empty() && m.build == own_build();
+    if m.name.is_empty() || same {
         return Ok(None);
     }
-    match asset_urls(&test) {
-        Some((url, sig_url)) => Ok(Some(Update {
-            version: name,
-            url,
-            sig_url,
-        })),
-        None => Ok(None),
-    }
+    Ok(Some(Update {
+        version: m.name,
+        files: Files::Package {
+            archive: m.archive,
+            sig: m.sig,
+        },
+    }))
 }
 
 /// Downloads, checks and installs the update. The program is replaced in
 /// place and must then be started again.
 pub fn install(update: &Update) -> Result<PathBuf, String> {
-    let archive = fetch(&update.url)?;
-    let sig_text = fetch(&update.sig_url)?;
+    let (archive, sig_text) = match &update.files {
+        Files::Release { url, sig_url } => (fetch(url)?, fetch(sig_url)?),
+        Files::Package { archive, sig } => {
+            let token = registry_token()?;
+            (
+                registry_get(&token, &format!("blobs/{archive}"), false)?,
+                registry_get(&token, &format!("blobs/{sig}"), false)?,
+            )
+        }
+    };
     verify(&archive, &sig_text)?;
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -226,6 +313,22 @@ mod tests {
         assert!(!newer("0.8.10", "0.8.10"));
         assert!(!newer("0.8.9", "0.8.10"));
         assert!(newer("v1.0.0", "0.9.9"));
+    }
+
+    #[test]
+    fn a_test_manifest_names_build_and_files() {
+        let json = r#"{"annotations":{"name":"0.8.10.3","build":"12-abc1234"},
+            "layers":[
+              {"digest":"sha256:aaa","annotations":{"org.opencontainers.image.title":"faderust-send-0.8.10.3-linux-x86_64.tar.gz"}},
+              {"digest":"sha256:bbb","annotations":{"org.opencontainers.image.title":"faderust-send-0.8.10.3-linux-x86_64.tar.gz.sig"}}]}"#;
+        let m = parse_manifest(json).unwrap();
+        assert_eq!(m.name, "0.8.10.3");
+        assert_eq!(m.build, "12-abc1234");
+        assert_eq!(
+            (m.archive.as_str(), m.sig.as_str()),
+            ("sha256:aaa", "sha256:bbb")
+        );
+        assert!(parse_manifest("{}").is_err());
     }
 
     #[test]

@@ -189,6 +189,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api -X DELETE /users/niklas970/packages/container/faderust-test || echo "no test package to delete"
+          gh api -X DELETE /users/niklas970/packages/container/faderust-send-test || echo "no sender test package to delete"
           for tag in $(gh release list --json tagName,isPrerelease --jq '.[] | select(.isPrerelease and (.tagName | startswith("test-"))) | .tagName'); do
             gh release delete "$tag" --cleanup-tag --yes || true
           done
