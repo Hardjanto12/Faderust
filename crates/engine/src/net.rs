@@ -30,11 +30,13 @@ pub const CHANNELS: u16 = 2;
 /// Audio handed to the engine per step.
 const STEP: Duration = Duration::from_millis(10);
 const STEP_FRAMES: usize = (RATE / 100) as usize;
-/// Frames collected before playing starts (and again after a gap).
-const TARGET_FRAMES: usize = STEP_FRAMES * 3;
-/// More than this is queued: the oldest audio is dropped, so a sender that
-/// runs a little fast does not build up a delay.
-const MAX_FRAMES: usize = STEP_FRAMES * 10;
+/// Frames collected before playing starts (and again after a gap). This is
+/// the cushion against network jitter (Wi-Fi easily needs 40 ms).
+const TARGET_FRAMES: usize = STEP_FRAMES * 6;
+/// The queue may be this far from the target before the speed is corrected.
+const SLACK_FRAMES: usize = STEP_FRAMES * 2;
+/// More than this is queued (after a stall): the oldest audio is dropped.
+const MAX_FRAMES: usize = STEP_FRAMES * 25;
 /// After a stall (sleeping thread) at most this many steps are caught up.
 const MAX_CATCH_UP: u32 = 10;
 /// A sender that sent nothing for this long may be replaced by another.
@@ -220,6 +222,39 @@ impl Drop for NetStream {
     }
 }
 
+/// Fills `out` (stereo, one step) from the queue. The sender's clock and this
+/// computer's never match exactly, so the queue slowly fills or drains. When
+/// it is fuller than the target one frame more is taken, when it is emptier
+/// one frame less, and the step is stretched over the output by linear
+/// interpolation: 0.2 % in speed, which nobody hears, instead of a gap or a
+/// jump every few seconds.
+fn take_step(queue: &mut VecDeque<[f32; 2]>, out: &mut [f32]) {
+    let want = out.len() / 2;
+    let len = queue.len();
+    let take = if len > TARGET_FRAMES + SLACK_FRAMES {
+        want + 1
+    } else if len < TARGET_FRAMES.saturating_sub(SLACK_FRAMES) {
+        want - 1
+    } else {
+        want
+    };
+    let take = take.min(len);
+    for (i, frame) in out.chunks_exact_mut(2).enumerate() {
+        if take == want {
+            frame.copy_from_slice(&queue[i]);
+        } else {
+            let pos = i as f32 * (take - 1) as f32 / (want - 1) as f32;
+            let i0 = pos as usize;
+            let i1 = (i0 + 1).min(take - 1);
+            let t = pos - i0 as f32;
+            for c in 0..2 {
+                frame[c] = queue[i0][c] * (1.0 - t) + queue[i1][c] * t;
+            }
+        }
+    }
+    queue.drain(..take);
+}
+
 /// Starts listening on [`PORT`]; `data` gets stereo audio at [`RATE`].
 /// Fails when the port is in use.
 pub fn open(mut data: InputCallback) -> Result<NetStream, String> {
@@ -297,9 +332,7 @@ pub fn open(mut data: InputCallback) -> Result<NetStream, String> {
                 }
                 buf.fill(0.0);
                 if !buffering {
-                    for (out, frame) in buf.chunks_exact_mut(2).zip(queue.drain(..STEP_FRAMES)) {
-                        out.copy_from_slice(&frame);
-                    }
+                    take_step(&mut queue, &mut buf);
                 }
                 data(&buf);
             }
@@ -322,6 +355,47 @@ mod tests {
         p.extend(0u32.to_le_bytes());
         p.extend(samples);
         p
+    }
+
+    fn ramp(n: usize) -> VecDeque<[f32; 2]> {
+        (0..n).map(|i| [i as f32, -(i as f32)]).collect()
+    }
+
+    #[test]
+    fn a_step_at_the_target_is_copied() {
+        let mut q = ramp(TARGET_FRAMES);
+        let mut out = vec![0.0; STEP_FRAMES * 2];
+        take_step(&mut q, &mut out);
+        assert_eq!(q.len(), TARGET_FRAMES - STEP_FRAMES);
+        assert_eq!((out[0], out[2]), (0.0, 1.0));
+    }
+
+    #[test]
+    fn a_full_queue_is_taken_one_frame_faster() {
+        let mut q = ramp(TARGET_FRAMES + SLACK_FRAMES + 50);
+        let before = q.len();
+        let mut out = vec![0.0; STEP_FRAMES * 2];
+        take_step(&mut q, &mut out);
+        assert_eq!(before - q.len(), STEP_FRAMES + 1);
+        // The step spans the whole stretch, in order, without jumps.
+        assert_eq!(out[0], 0.0);
+        let last = out[out.len() - 2];
+        assert!((last - STEP_FRAMES as f32).abs() < 1e-3, "{last}");
+        assert!(out.chunks_exact(2).collect::<Vec<_>>().windows(2).all(|w| {
+            let d = w[1][0] - w[0][0];
+            d > 0.99 && d < 1.01 + 0.01
+        }));
+    }
+
+    #[test]
+    fn a_thin_queue_is_taken_one_frame_slower() {
+        let mut q = ramp(STEP_FRAMES + 10);
+        let before = q.len();
+        let mut out = vec![0.0; STEP_FRAMES * 2];
+        take_step(&mut q, &mut out);
+        assert_eq!(before - q.len(), STEP_FRAMES - 1);
+        let last = out[out.len() - 2];
+        assert!((last - (STEP_FRAMES - 2) as f32).abs() < 1e-3, "{last}");
     }
 
     #[test]
