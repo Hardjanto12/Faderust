@@ -9,6 +9,7 @@ use iced::widget::{
 use iced::{Color, Element, Length, Subscription, Task, Theme};
 
 use crate::link::{self, Found};
+use crate::media;
 use crate::source::{open, pick, sources, Running};
 use crate::update;
 
@@ -16,6 +17,53 @@ const ORANGE: Color = Color::from_rgb(1.0, 0.541, 0.122);
 const GREEN: Color = Color::from_rgb(0.0, 0.902, 0.463);
 const RED: Color = Color::from_rgb(0.878, 0.322, 0.294);
 const MUTED: Color = Color::from_rgb(0.62, 0.65, 0.69);
+
+/// What the window remembers between runs: sound, computer, typed address.
+#[derive(Default)]
+struct Remembered {
+    device: Option<String>,
+    computer: Option<String>,
+    address: String,
+}
+
+fn settings_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("faderust-send").join("window.txt"))
+}
+
+fn load_remembered() -> Remembered {
+    let text = settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let mut r = Remembered::default();
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("device", v)) if !v.is_empty() => r.device = Some(v.to_string()),
+            Some(("computer", v)) if !v.is_empty() => r.computer = Some(v.to_string()),
+            Some(("address", v)) => r.address = v.to_string(),
+            _ => {}
+        }
+    }
+    r
+}
+
+fn save_remembered(s: &Sender) {
+    let Some(path) = settings_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = format!(
+        "device={}\ncomputer={}\naddress={}\n",
+        s.device.clone().unwrap_or_default(),
+        s.computer.clone().unwrap_or_default(),
+        s.address.trim()
+    );
+    let _ = std::fs::write(path, text);
+}
 
 /// How the status line is coloured.
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +87,10 @@ pub struct Sender {
     address: String,
     searching: bool,
     stream: Option<Running>,
+    /// Listens for pause / play from Faderust while sending.
+    listener: Option<media::Listener>,
+    /// Where to send pause / play to: Faderust's address, the pairing token and key.
+    peer: Option<(std::net::IpAddr, String, [u8; 32])>,
     /// What the sound was like a moment ago, 0.0..=1.0 (for the level bar).
     level: f32,
     /// Counts the streams started, so the end of an old one is ignored.
@@ -52,6 +104,14 @@ pub struct Sender {
 }
 
 impl Sender {
+    /// Stops the sound and everything that belongs to it.
+    fn halt(&mut self) {
+        self.stream = None;
+        self.listener = None;
+        self.peer = None;
+        self.level = 0.0;
+    }
+
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
         self.tone = tone;
         self.status = text.into();
@@ -81,6 +141,8 @@ pub enum Message {
     Start,
     Paired(Result<(String, String, String), String>),
     Stop,
+    /// Pause / play on the Faderust computer.
+    RemoteMedia,
     Ended(u32, String),
     Tick,
     Check,
@@ -143,7 +205,11 @@ fn ticks() -> impl iced::futures::Stream<Item = Message> {
 }
 
 fn boot() -> (Sender, Task<Message>) {
+    let remembered = load_remembered();
     let mut state = Sender {
+        device: remembered.device,
+        computer: remembered.computer,
+        address: remembered.address,
         saved: link::saved(),
         test_channel: update::test_channel(),
         searching: true,
@@ -151,10 +217,11 @@ fn boot() -> (Sender, Task<Message>) {
     };
     state.refresh_devices();
     state.say(Tone::Info, "Suche Faderust im Netz …");
+    let extra = state.address.trim().parse::<std::net::IpAddr>().ok();
     (
         state,
         Task::batch([
-            Task::perform(async { link::search(None) }, Message::Searched),
+            Task::perform(async move { link::search(extra) }, Message::Searched),
             Task::perform(async { update::check() }, Message::Checked),
         ]),
     )
@@ -171,6 +238,7 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
         }
         Message::Address(a) => {
             s.address = a;
+            save_remembered(s);
             Task::none()
         }
         Message::Searched(res) => {
@@ -201,10 +269,12 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
         }
         Message::Device(d) => {
             s.device = Some(d);
+            save_remembered(s);
             Task::none()
         }
         Message::Computer(c) => {
             s.computer = Some(c);
+            save_remembered(s);
             Task::none()
         }
         Message::Code(c) => {
@@ -272,7 +342,7 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
                 return Task::none();
             };
             // The sound stops: the program starts again with the new version.
-            s.stream = None;
+            s.halt();
             s.say(Tone::Info, format!("Installiere {} …", u.version));
             Task::perform(async move { update::install(&u) }, Message::Installed)
         }
@@ -292,15 +362,27 @@ fn update(s: &mut Sender, m: Message) -> Task<Message> {
             Task::none()
         }
         Message::Stop => {
-            s.stream = None;
-            s.level = 0.0;
+            s.halt();
             s.say(Tone::Info, "Gestoppt.");
+            Task::none()
+        }
+        Message::RemoteMedia => {
+            if let Some((ip, token, key)) = &s.peer {
+                match media::send_to_faderust(
+                    *ip,
+                    token,
+                    key,
+                    faderust_engine::net::media::Cmd::Toggle,
+                ) {
+                    Ok(()) => s.say(Tone::Info, "Pause / Weiter an Windows geschickt."),
+                    Err(e) => s.say(Tone::Bad, e),
+                }
+            }
             Task::none()
         }
         Message::Ended(gen, e) => {
             if gen == s.generation {
-                s.stream = None;
-                s.level = 0.0;
+                s.halt();
                 if e.is_empty() {
                     s.say(Tone::Info, "Gestoppt.");
                 } else {
@@ -350,9 +432,15 @@ fn begin(s: &mut Sender, found: Found, token: String, key: String) -> Task<Messa
         return Task::none();
     };
     let addr = std::net::SocketAddr::new(found.ip, faderust_engine::net::PORT);
+    let key_bytes: Option<[u8; 32]> =
+        faderust_engine::net::secure::from_hex(&key).and_then(|k| k.try_into().ok());
+    let token_copy = token.clone();
     match open(&source, addr, token, key) {
         Ok((running, errors)) => {
             s.stream = Some(running);
+            // Pause / play both ways; the sound still goes if this fails.
+            s.listener = key_bytes.and_then(|k| media::Listener::start(token_copy.clone(), k).ok());
+            s.peer = key_bytes.map(|k| (found.ip, token_copy, k));
             s.generation += 1;
             s.level = 0.0;
             s.say(Tone::Good, format!("Sendet an \"{}\".", found.name));
@@ -464,6 +552,11 @@ fn view(s: &Sender) -> Element<'_, Message> {
         .width(Length::Fill),
     );
 
+    let media_button = sending.then(|| {
+        button(text("Windows: Pause / Weiter").size(14))
+            .style(button::secondary)
+            .on_press(Message::RemoteMedia)
+    });
     let go = if sending {
         button(text("Stopp").size(18).width(Length::Fill).center())
             .style(button::danger)
@@ -510,6 +603,7 @@ fn view(s: &Sender) -> Element<'_, Message> {
         card("FADERUST-RECHNER", target),
         go,
         status,
+        column(media_button.into_iter().map(Element::from)),
         space::vertical(),
         footer,
     ]

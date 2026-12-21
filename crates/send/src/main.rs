@@ -12,6 +12,7 @@ use faderust_engine::net::PORT;
 
 mod gui;
 mod link;
+mod media;
 mod source;
 mod update;
 
@@ -120,6 +121,10 @@ fn run() -> Result<(), String> {
     // Where the sound goes, and under which stream name (the pairing token).
     let (addr, token, key) = connect(&args)?;
     let source = pick(&host, args.device.as_deref())?;
+    // Faderust can pause and resume what plays here while the sound runs.
+    let _listener = faderust_engine::net::secure::from_hex(&key)
+        .and_then(|k| k.try_into().ok())
+        .and_then(|k| media::Listener::start(token.clone(), k).ok());
     let (stream, errors) = open(&source, addr, token, key)?;
     println!(
         "Sending \"{}\" to {addr}. Press Ctrl+C to stop.",

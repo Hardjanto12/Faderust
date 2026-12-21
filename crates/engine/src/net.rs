@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::InputCallback;
 
+pub mod media;
 pub mod pair;
 pub mod secure;
 
@@ -274,6 +275,7 @@ pub fn open(mut data: InputCallback) -> Result<NetStream, String> {
             let mut queue: VecDeque<[f32; 2]> = VecDeque::new();
             let mut resampler = Resampler::new();
             let mut sender: Option<(SocketAddr, Instant)> = None;
+            let mut noted: Option<std::net::IpAddr> = None;
             let mut buffering = true;
             let mut buf = vec![0.0f32; STEP_FRAMES * 2];
             let mut due = Instant::now();
@@ -300,6 +302,11 @@ pub fn open(mut data: InputCallback) -> Result<NetStream, String> {
                                 buffering = true;
                             }
                             sender = Some((from, now));
+                            if noted != Some(from.ip()) {
+                                // So Faderust can reach this sender (media commands).
+                                pair::note_peer(stream_name(&packet[..n]), from.ip());
+                                noted = Some(from.ip());
+                            }
                             resampler.push(&p, &mut queue);
                         }
                     }

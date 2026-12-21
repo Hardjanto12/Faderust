@@ -4,6 +4,10 @@
 //! only sessions that are playing are touched, and only those get resumed.
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::Mutex;
+
+use faderust_core::net::media::Cmd;
 
 /// Pausing that long ago is too old to resume (the user moved on).
 const RESUME_WITHIN_SECS: u64 = 15 * 60;
@@ -115,6 +119,72 @@ pub fn resume(dir: &Path) {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
+
+/// The players a command from the network sender paused (by app id), so the
+/// next "play" resumes exactly those.
+#[cfg(windows)]
+static REMOTE_PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A pause / play / toggle request from a paired sender on another computer.
+#[cfg(windows)]
+pub fn command(cmd: Cmd) {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
+    init();
+    let Ok(sessions) = manager().and_then(|m| m.GetSessions()) else {
+        return;
+    };
+    let status = |session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession| {
+        session
+            .GetPlaybackInfo()
+            .and_then(|i| i.PlaybackStatus())
+            .ok()
+    };
+    let id_of = |session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession| {
+        session
+            .SourceAppUserModelId()
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    };
+    let any_playing = sessions
+        .into_iter()
+        .any(|session| status(&session) == Some(Status::Playing));
+    let pause = match cmd {
+        Cmd::Pause => true,
+        Cmd::Play => false,
+        Cmd::Toggle => any_playing,
+    };
+    let Ok(sessions) = manager().and_then(|m| m.GetSessions()) else {
+        return;
+    };
+    let mut paused = REMOTE_PAUSED.lock().unwrap_or_else(|e| e.into_inner());
+    for session in sessions {
+        let id = id_of(&session);
+        if pause {
+            if status(&session) == Some(Status::Playing)
+                && session
+                    .TryPauseAsync()
+                    .and_then(|r| r.join())
+                    .unwrap_or(false)
+                && !id.is_empty()
+                && !paused.contains(&id)
+            {
+                paused.push(id);
+            }
+        } else if let Some(at) = paused.iter().position(|p| *p == id) {
+            if status(&session) == Some(Status::Paused)
+                && session
+                    .TryPlayAsync()
+                    .and_then(|r| r.join())
+                    .unwrap_or(false)
+            {
+                paused.remove(at);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn command(_cmd: Cmd) {}
 
 /// The media session manager, waiting for the asynchronous request.
 #[cfg(windows)]

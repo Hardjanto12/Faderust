@@ -2473,6 +2473,7 @@ fn net_section(app: &App) -> Element<'_, Message> {
                 row![
                     text(name).size(13).color(text_color()),
                     space().width(Length::Fill),
+                    btn("Pause / Weiter", edit(Edit::NetMedia(token.clone())), false),
                     btn("Entfernen", edit(Edit::NetUnpair(token)), false),
                 ]
                 .spacing(8)

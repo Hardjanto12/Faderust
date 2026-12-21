@@ -16,14 +16,15 @@
 //! for paired tokens, and only when it is sealed with the pairing's audio key
 //! (see [`super::secure`]).
 
-use std::net::UdpSocket;
+use std::net::{IpAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 
+use super::media::{self, Cmd, To};
 use super::secure;
 
 /// UDP port of the control socket (the audio uses [`super::PORT`]).
@@ -41,6 +42,10 @@ struct Entry {
     token: String,
     name: String,
     key: [u8; 32],
+    /// Where its sound came from last (for media commands to the sender).
+    ip: Option<IpAddr>,
+    /// Time of the newest media command accepted from it.
+    media_seen: u64,
 }
 
 /// A key exchange that has answered and waits for the confirmation.
@@ -97,7 +102,13 @@ pub fn load(list: Vec<(String, String, String)>) {
         .into_iter()
         .filter_map(|(token, name, key)| {
             let key: [u8; 32] = secure::from_hex(&key)?.try_into().ok()?;
-            Some(Entry { token, name, key })
+            Some(Entry {
+                token,
+                name,
+                key,
+                ip: None,
+                media_seen: 0,
+            })
         })
         .collect();
     state().paired = paired;
@@ -129,6 +140,66 @@ pub fn unpair(token: &str) {
 /// Changes whenever a sender is paired or removed.
 pub fn version() -> u64 {
     VERSION.load(SeqCst)
+}
+
+/// Notes where the sound of a paired stream comes from.
+pub fn note_peer(stream: &str, ip: IpAddr) {
+    if let Some(e) = state().paired.iter_mut().find(|e| e.token == stream) {
+        e.ip = Some(ip);
+    }
+}
+
+type MediaHandler = Arc<dyn Fn(Cmd) + Send + Sync>;
+static MEDIA_HANDLER: Mutex<Option<MediaHandler>> = Mutex::new(None);
+
+/// What to do when a paired sender asks Faderust to pause or play. The
+/// handler runs on the control thread: keep it short.
+pub fn set_media_handler(handler: impl Fn(Cmd) + Send + Sync + 'static) {
+    *MEDIA_HANDLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(handler));
+}
+
+/// Asks the paired sender `token` to pause or play. Fails when it has not
+/// sent sound yet (its address is not known) or the message cannot be sent.
+pub fn send_media(token: &str, cmd: Cmd) -> Result<(), String> {
+    let (key, ip) = {
+        let s = state();
+        let e = s
+            .paired
+            .iter()
+            .find(|e| e.token == token)
+            .ok_or("Sender nicht gekoppelt")?;
+        (
+            e.key,
+            e.ip.ok_or("Der Sender hat noch keinen Ton geschickt")?,
+        )
+    };
+    let msg = media::message(To::Sender, token, &key, cmd).ok_or("Verschlüsseln nicht möglich")?;
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    socket
+        .send_to(msg.as_bytes(), (ip, media::SENDER_PORT))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// A media command from a paired sender; the answer says whether it counted.
+fn media_request(s: &mut State, rest: &str) -> Option<String> {
+    let (token, hex) = rest.split_once(' ')?;
+    let handler = MEDIA_HANDLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let entry = s.paired.iter_mut().find(|e| e.token == token)?;
+    let key = entry.key;
+    let ok = match media::open(To::Faderust, &key, hex.trim(), &mut entry.media_seen) {
+        Some(cmd) => {
+            if let Some(h) = handler {
+                h(cmd);
+            }
+            true
+        }
+        None => false,
+    };
+    Some(format!("{MAGIC} {}", if ok { "OK" } else { "NO" }))
 }
 
 /// The audio key of a paired stream; `None` for strangers.
@@ -207,6 +278,9 @@ fn answer(s: &mut State, msg: &str) -> Option<String> {
     if rest == "HELLO" {
         return Some(format!("{MAGIC} HERE {}", s.computer));
     }
+    if let Some(r) = rest.strip_prefix("MEDIA ") {
+        return media_request(s, r);
+    }
     let live = s
         .code
         .as_ref()
@@ -270,6 +344,8 @@ fn answer(s: &mut State, msg: &str) -> Option<String> {
             token,
             name,
             key: keys.audio,
+            ip: None,
+            media_seen: 0,
         });
         s.code = None;
         VERSION.fetch_add(1, SeqCst);
@@ -413,5 +489,27 @@ mod tests {
         let token = random_token().unwrap();
         assert_eq!(token.len(), 12);
         assert_ne!(token, random_token().unwrap());
+    }
+
+    #[test]
+    fn a_paired_sender_can_pause_faderust_but_a_stranger_cannot() {
+        use std::sync::atomic::AtomicUsize;
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        set_media_handler(|cmd| {
+            assert_eq!(cmd, Cmd::Pause);
+            SEEN.fetch_add(1, SeqCst);
+        });
+        let mut s = fresh(Some("123456"));
+        let (token, key) = pair_as(&mut s, "123456", "Laptop").unwrap();
+        let ask = |s: &mut State, key: &[u8; 32], token: &str| {
+            let msg = media::message(To::Faderust, token, key, Cmd::Pause).unwrap();
+            answer(s, &msg)
+        };
+        assert_eq!(ask(&mut s, &key, &token).as_deref(), Some("FDR1 OK"));
+        assert_eq!(SEEN.load(SeqCst), 1);
+        // A wrong key, and an unknown token, do nothing.
+        assert_eq!(ask(&mut s, &[1; 32], &token).as_deref(), Some("FDR1 NO"));
+        assert_eq!(ask(&mut s, &key, "nobody"), None);
+        assert_eq!(SEEN.load(SeqCst), 1);
     }
 }

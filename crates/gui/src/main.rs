@@ -531,6 +531,8 @@ pub enum Edit {
     NetPair,
     NetPairStop,
     NetUnpair(String),
+    /// Pause or resume what plays on the paired sender.
+    NetMedia(String),
     Autostart(bool),
     OpenLogFolder,
     CopyLog,
@@ -1725,6 +1727,12 @@ impl App {
                 .map(|p| (p[0].clone(), p[1].clone(), p[2].clone()))
                 .collect(),
         );
+        // A paired sender can pause and resume what plays on this computer.
+        faderust_core::net::pair::set_media_handler(|cmd| {
+            let _ = std::thread::Builder::new()
+                .name("faderust-media".into())
+                .spawn(move || media::command(cmd));
+        });
         faderust_core::net::pair::set_computer(
             &std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
@@ -3106,6 +3114,15 @@ impl App {
             }
             Edit::NetPairStop => faderust_core::net::pair::stop_pairing(),
             Edit::NetUnpair(token) => faderust_core::net::pair::unpair(&token),
+            Edit::NetMedia(token) => {
+                self.net_error.clear();
+                if let Err(e) = faderust_core::net::pair::send_media(
+                    &token,
+                    faderust_core::net::media::Cmd::Toggle,
+                ) {
+                    self.net_error = e;
+                }
+            }
             Edit::UsbRepair => {
                 self.usb_busy = true;
                 self.dialog_error.clear();
