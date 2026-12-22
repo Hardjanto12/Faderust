@@ -14,16 +14,16 @@
   },
   "dependencies": {
     "@elgato/streamdeck": "^3.0.7",
-    "ws": "^8.23.1"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@elgato/cli": "^1.10.6",
-    "@rollup/plugin-commonjs": "^29.1.0",
-    "@rollup/plugin-node-resolve": "^16.0.3",
+    "@rollup/plugin-commonjs": "^29.1.2",
+    "@rollup/plugin-node-resolve": "^16.1.0",
     "@rollup/plugin-terser": "^1.1.0",
-    "@rollup/plugin-typescript": "^12.3.1",
+    "@rollup/plugin-typescript": "^12.4.0",
     "@tsconfig/node24": "^24.0.6",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
     "rollup": "^4.70.0",
     "tslib": "^2.9.1",
