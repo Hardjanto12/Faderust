@@ -260,6 +260,9 @@ pub struct Prefs {
     /// The main window was maximised when it was last closed; `win` then
     /// stays the size it has when it is not.
     pub win_max: bool,
+    /// The work area (physical px) of the screen the window was maximised on,
+    /// so it opens maximised on that screen again.
+    pub win_max_px: Option<[i32; 4]>,
     /// Senders paired with the network input: (token, name).
     /// Paired senders: token, name, audio key (hex).
     pub net_paired: Vec<[String; 3]>,

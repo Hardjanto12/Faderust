@@ -328,6 +328,9 @@ pub struct App {
     hist_at: Instant,
     /// While the saved window rect is put back: when it began, the rect, steps done.
     restore: Option<(Instant, [i32; 4], u8)>,
+    /// Started into the tray although the window was maximised: maximise it
+    /// when it is first shown.
+    pending_max: bool,
     size_keep: Option<Size>,
     /// Last known position of the main window (for the next start).
     pos_keep: Option<Point>,
@@ -1191,7 +1194,9 @@ impl App {
     /// Writes where the main window is, so the next start (also after an
     /// update) opens it in the same place and size.
     fn remember_window(&mut self) {
-        if self.mini {
+        // Not while the window still waits to be maximised: it would be
+        // remembered as not maximised.
+        if self.mini || self.pending_max {
             return;
         }
         let old = self.prefs.win;
@@ -1213,8 +1218,21 @@ impl App {
             shell::save_prefs(&self.dir, &prefs);
             self.prefs = prefs;
         }
-        // A maximised window has the screen's size, not the one to go back to.
+        // A maximised window has the screen's size, not the one to go back to;
+        // only the screen it is on is remembered.
         if maximized {
+            if let Some(screen) = win_screen(self.hwnd) {
+                if Some(screen) != self.prefs.win_max_px {
+                    faderust_core::log::write(&format!(
+                        "Fenster gemerkt: maximiert auf Bildschirm {},{} {}x{}",
+                        screen[0], screen[1], screen[2], screen[3]
+                    ));
+                    let mut prefs = self.prefs.clone();
+                    prefs.win_max_px = Some(screen);
+                    shell::save_prefs(&self.dir, &prefs);
+                    self.prefs = prefs;
+                }
+            }
             return;
         }
         let win = Some([pos.x, pos.y, size.width, size.height]);
@@ -1390,12 +1408,19 @@ impl App {
     fn show(&mut self) -> Task<Message> {
         self.visible.store(true, Ordering::Relaxed);
         self.popup_hid_main = false;
+        let maximize = std::mem::take(&mut self.pending_max);
         match self.win_id {
-            Some(id) => Task::batch([
-                window::set_mode(id, window::Mode::Windowed),
-                window::minimize(id, false),
-                window::gain_focus(id),
-            ]),
+            Some(id) => {
+                let mut tasks = vec![
+                    window::set_mode(id, window::Mode::Windowed),
+                    window::minimize(id, false),
+                ];
+                if maximize {
+                    tasks.push(window::maximize(id, true));
+                }
+                tasks.push(window::gain_focus(id));
+                Task::batch(tasks)
+            }
             None => Task::none(),
         }
     }
@@ -1777,6 +1802,7 @@ impl App {
             hwnd: 0,
             hist_at: Instant::now(),
             restore: None,
+            pending_max: false,
             size_keep: Some(Size::new(1400.0, 860.0)),
             pos_keep: None,
             win_dirty: None,
@@ -1893,7 +1919,11 @@ impl App {
         if let Some(w) = app.prefs.win {
             app.size_keep = Some(Size::new(w[2], w[3]));
         }
-        let (main_id, open) = window::open(main_window(app.prefs.win, app.prefs.win_max));
+        // With a known screen the window is moved there first and maximised
+        // afterwards (see `Message::Hwnd`); a logical position does not hit
+        // the right screen reliably.
+        let maximized = app.prefs.win_max && max_screen(&app.prefs).is_none();
+        let (main_id, open) = window::open(main_window(app.prefs.win, maximized));
         app.win_id = Some(main_id);
         let mut tasks = vec![app.open(dialog), open.map(|id| Message::WinId(Some(id)))];
         if hide_closed(app.hide_after) {
@@ -2223,7 +2253,22 @@ impl App {
             }
             Message::Hwnd(h) => {
                 self.hwnd = h;
-                if let (Some(rect), false) = (self.prefs.win_px, self.prefs.win_max) {
+                if let Some(screen) = max_screen(&self.prefs) {
+                    let rect = rect_on_screen(self.prefs.win_px, screen);
+                    faderust_core::log::write(&format!(
+                        "Fenster maximieren auf Bildschirm {},{} {}x{}",
+                        screen[0], screen[1], screen[2], screen[3]
+                    ));
+                    // Twice: a screen with another scaling resizes the window
+                    // as it arrives.
+                    set_win_rect(h, rect);
+                    set_win_rect(h, rect);
+                    if std::env::args().any(|a| a == shell::MINIMIZED_ARG) {
+                        self.pending_max = true;
+                    } else if let Some(id) = self.win_id {
+                        return window::maximize(id, true);
+                    }
+                } else if let (Some(rect), false) = (self.prefs.win_px, self.prefs.win_max) {
                     if px_on_screen(rect) {
                         faderust_core::log::write(&format!(
                             "Fenster setzen (Pixel): {},{} {}x{}",
@@ -5612,6 +5657,61 @@ fn win_maximized(_: u64) -> bool {
     false
 }
 
+/// The work area (physical px) of the screen the window is on.
+#[cfg(windows)]
+fn win_screen(h: u64) -> Option<[i32; 4]> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    if h == 0 {
+        return None;
+    }
+    let hwnd = HWND(h as usize as *mut std::ffi::c_void);
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    // SAFETY: plain queries on our own window; `info` has its size set.
+    unsafe {
+        if IsIconic(hwnd).as_bool()
+            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+                .as_bool()
+        {
+            return None;
+        }
+    }
+    let r = info.rcWork;
+    Some([r.left, r.top, r.right - r.left, r.bottom - r.top])
+}
+
+#[cfg(not(windows))]
+fn win_screen(_: u64) -> Option<[i32; 4]> {
+    None
+}
+
+/// The screen to open maximised on, while it is still there.
+fn max_screen(prefs: &shell::Prefs) -> Option<[i32; 4]> {
+    prefs
+        .win_max_px
+        .filter(|s| prefs.win_max && px_on_screen(*s))
+}
+
+/// The not-maximised window on `screen`: where it was if that is on this
+/// screen, else in its middle.
+fn rect_on_screen(normal: Option<[i32; 4]>, screen: [i32; 4]) -> [i32; 4] {
+    let [sx, sy, sw, sh] = screen;
+    if let Some([x, y, w, h]) = normal {
+        let (cx, cy) = (x + w / 2, y + h / 2);
+        if (sx..sx + sw).contains(&cx) && (sy..sy + sh).contains(&cy) {
+            return [x, y, w, h];
+        }
+    }
+    let (w, h) = normal.map_or((sw * 3 / 4, sh * 3 / 4), |r| (r[2].min(sw), r[3].min(sh)));
+    [sx + (sw - w) / 2, sy + (sh - h) / 2, w, h]
+}
+
 /// Moves the dialog window to the middle of the main window, in physical
 /// pixels.
 #[cfg(windows)]
@@ -5758,6 +5858,27 @@ mod glide_tests {
         }
         assert_eq!(pos, want);
         assert!(!glide(&mut pos, &mut vel, 0.0, 1.0 / 90.0, 0.08));
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_is_put_on_the_screen_it_was_maximised_on() {
+        let second = [1920, 0, 2560, 1400];
+        // Already there: stays.
+        assert_eq!(
+            rect_on_screen(Some([2000, 100, 800, 600]), second),
+            [2000, 100, 800, 600]
+        );
+        // On the other screen: same size, in the middle of this one.
+        assert_eq!(
+            rect_on_screen(Some([100, 100, 800, 600]), second),
+            [2800, 400, 800, 600]
+        );
+        assert_eq!(rect_on_screen(None, second), [2240, 175, 1920, 1050]);
     }
 }
 
