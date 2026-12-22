@@ -29,6 +29,11 @@ pub enum Glyph {
     Globe,
     Pad,
     Chat,
+    /// The keys under a strip: mute (crossed loudspeaker) and echo.
+    Mute,
+    Echo,
+    /// Pause / resume on the computer that sends the network sound.
+    PlayPause,
     /// Window buttons: minimise, maximise, close.
     WinMin,
     WinMax,
@@ -159,6 +164,55 @@ impl<M> canvas::Program<M> for Icon {
                     let mut c = self.color;
                     c.a *= a;
                     f.stroke(&wave, line.with_color(c));
+                }
+            }
+            Glyph::Mute => {
+                let body = Path::new(|b| {
+                    b.move_to(p(1.5, 6.0));
+                    b.line_to(p(4.5, 6.0));
+                    b.line_to(p(8.5, 2.5));
+                    b.line_to(p(8.5, 13.5));
+                    b.line_to(p(4.5, 10.0));
+                    b.line_to(p(1.5, 10.0));
+                    b.close();
+                });
+                f.fill(&body, Fill::from(self.color));
+                f.stroke(&body, line);
+                f.stroke(&Path::line(p(10.8, 5.8), p(15.0, 10.2)), line);
+                f.stroke(&Path::line(p(15.0, 5.8), p(10.8, 10.2)), line);
+            }
+            Glyph::Echo => {
+                // A source and its repeats, fading out.
+                f.fill(&Path::circle(p(3.5, 8.0), 2.0 * k), Fill::from(self.color));
+                for (r, a) in [(3.8_f32, 1.0_f32), (7.0, 0.75), (10.2, 0.5)] {
+                    let wave = Path::new(|b| {
+                        b.arc(canvas::path::Arc {
+                            center: p(3.5, 8.0),
+                            radius: r * k,
+                            start_angle: iced::Radians(-0.65),
+                            end_angle: iced::Radians(0.65),
+                        });
+                    });
+                    let mut c = self.color;
+                    c.a *= a;
+                    f.stroke(&wave, line.with_color(c));
+                }
+            }
+            Glyph::PlayPause => {
+                let play = Path::new(|b| {
+                    b.move_to(p(1.5, 3.5));
+                    b.line_to(p(8.0, 8.0));
+                    b.line_to(p(1.5, 12.5));
+                    b.close();
+                });
+                f.fill(&play, Fill::from(self.color));
+                for x in [9.8, 13.0] {
+                    let bar = Path::rounded_rectangle(
+                        p(x, 3.5),
+                        Size::new(1.8 * k, 9.0 * k),
+                        (0.6 * k).into(),
+                    );
+                    f.fill(&bar, Fill::from(self.color));
                 }
             }
             Glyph::Bookmark => {

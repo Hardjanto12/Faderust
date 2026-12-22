@@ -648,6 +648,8 @@ pub enum Message {
     ClosePopup,
     PopupOpened(window::Id),
     DialogHwnd(u64),
+    /// Pause / play on the computer that sends the network sound.
+    NetPlayPause,
     Minimize,
     ToggleMax,
     Drag,
@@ -2280,6 +2282,25 @@ impl App {
                         faderust_core::log::write(
                             "Gemerktes Fenster (Pixel) liegt auf keinem Bildschirm",
                         );
+                    }
+                }
+            }
+            Message::NetPlayPause => {
+                // Every paired sender that is running; one answer is enough.
+                let results: Vec<Result<(), String>> = self
+                    .prefs
+                    .net_paired
+                    .iter()
+                    .map(|p| {
+                        faderust_core::net::pair::send_media(
+                            &p[0],
+                            faderust_core::net::media::Cmd::Toggle,
+                        )
+                    })
+                    .collect();
+                if results.iter().all(Result::is_err) {
+                    if let Some(Err(e)) = results.into_iter().next() {
+                        self.say("error", e);
                     }
                 }
             }
@@ -4083,13 +4104,19 @@ impl App {
 
     /// The device line under an output's name. A press on it releases the
     /// output for another device, or opens it again.
+    /// The device name under an output: close to the normal text, so it
+    /// stays readable in every design.
+    fn note_color() -> Color {
+        mix(muted_color(), text_color(), 0.7)
+    }
+
     fn note(o: usize, text_: &str, on: bool) -> Element<'static, Message> {
         iced::widget::mouse_area(
             container(
                 text(text_.to_string())
                     .size(11)
                     .wrapping(iced::widget::text::Wrapping::None)
-                    .color(if on { signal() } else { muted_color() }),
+                    .color(if on { signal() } else { Self::note_color() }),
             )
             .width(Length::Fill)
             .height(14)
@@ -4110,7 +4137,52 @@ impl App {
         }
     }
 
-    fn readout(&self, db: f32, muted: bool) -> Element<'static, Message> {
+    /// The level under a fader. The network strip (`remote`) has pause / play
+    /// for the sending computer next to it; the line is as high on every
+    /// strip, so the faders stay level.
+    fn value_line(
+        &self,
+        db: f32,
+        muted: bool,
+        remote: bool,
+        narrow: bool,
+    ) -> Element<'static, Message> {
+        let value = (!self.is_mini() && !self.prefs.hide_readout)
+            .then(|| self.readout(db, muted, remote && narrow));
+        let play = (remote && !self.is_mini()).then(|| {
+            let icon = Canvas::new(icons::Icon {
+                glyph: icons::Glyph::PlayPause,
+                color: if text_color().r > 0.5 {
+                    accent_light()
+                } else {
+                    accent()
+                },
+                on: false,
+            })
+            .width(20)
+            .height(20);
+            dialogs::tip(
+                button(container(icon).center(Length::Fill))
+                    .width(38)
+                    .height(30)
+                    .padding(0)
+                    .on_press(Message::NetPlayPause)
+                    .style(key(Look::Secondary)),
+                "Pause / Weiter",
+            )
+        });
+        if value.is_none() && play.is_none() {
+            return space().height(0).into();
+        }
+        let line = row![].extend(value).extend(play);
+        container(line.spacing(6).align_y(Vertical::Center))
+            .height(32)
+            .center_x(Length::Fill)
+            .align_y(Vertical::Center)
+            .into()
+    }
+
+    fn readout(&self, db: f32, muted: bool, compact: bool) -> Element<'static, Message> {
         let value = text(if db <= scale::OFF {
             "−∞ dB".to_string()
         } else {
@@ -4143,9 +4215,9 @@ impl App {
                 })
                 .center(),
         )
-        .width(88)
+        .width(if compact { 66 } else { 88 })
         .padding([4, 0])
-        .center_x(88)
+        .center_x(if compact { 66 } else { 88 })
         .style(move |_| container::Style {
             background: Some(Background::Color(match lcd {
                 Some(c) => style::mix(c, Color::BLACK, 0.9),
@@ -4218,6 +4290,28 @@ impl App {
     }
 
     /// Lit keycap: an LED strip on top glows red when muted.
+    /// A symbol in the middle of a small key.
+    fn key_icon(glyph: icons::Glyph, look: Look) -> Element<'static, Message> {
+        // Plain keys carry their symbol in the accent colour; on a coloured
+        // key (muted, echo on) it has that key's text colour.
+        let color = match look {
+            Look::Secondary if text_color().r > 0.5 => accent_light(),
+            Look::Secondary => accent(),
+            _ => look_text(look),
+        };
+        let icon = Canvas::new(icons::Icon {
+            glyph,
+            color,
+            on: false,
+        })
+        .width(20)
+        .height(20);
+        container(icon)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+    }
+
     fn mute_button(on: bool, msg: Message, label: &'static str) -> Element<'static, Message> {
         let key = button(
             text(label)
@@ -4421,15 +4515,18 @@ impl App {
         } else {
             foot
         };
+        // The network input's strip also pauses and resumes the sender.
+        let remote =
+            i != SAMPLE && s.device == faderust_core::net::ID && !self.prefs.net_paired.is_empty();
         // Mute, effects and echo in one row when the block is on.
         let bottom: Element<'_, Message> = if self.prefs.button_row && !self.is_mini() {
-            let cell = |label: &'static str,
+            let cell = |glyph: icons::Glyph,
                         msg: Message,
                         look: Look,
                         hint: &'static str|
              -> Element<'_, Message> {
                 dialogs::tip(
-                    button(text(label).size(12).color(look_text(look)).center())
+                    button(Self::key_icon(glyph, look))
                         .width(Length::Fill)
                         .height(28)
                         .padding(0)
@@ -4438,17 +4535,14 @@ impl App {
                     hint,
                 )
             };
-            let mute = button(
-                text("M")
-                    .size(12)
-                    .font(BOLD)
-                    .color(look_text(if s.muted {
-                        Look::Danger
-                    } else {
-                        Look::Secondary
-                    }))
-                    .center(),
-            )
+            let mute = button(Self::key_icon(
+                icons::Glyph::Mute,
+                if s.muted {
+                    Look::Danger
+                } else {
+                    Look::Secondary
+                },
+            ))
             .width(Length::Fill)
             .height(28)
             .padding(0)
@@ -4457,7 +4551,7 @@ impl App {
             let mut r = row![
                 dialogs::tip(mute, "Stumm"),
                 cell(
-                    "FX",
+                    icons::Glyph::Sliders,
                     Message::Open(Some(Dialog::Fx(i))),
                     Look::Secondary,
                     "Effekte"
@@ -4468,7 +4562,7 @@ impl App {
             if self.prefs.echo_button {
                 let on = self.fx.get(i).is_some_and(|f| f.echo);
                 r = r.push(cell(
-                    "E",
+                    icons::Glyph::Echo,
                     Message::Edit(Edit::Echo(i, !on)),
                     if on { Look::Primary } else { Look::Secondary },
                     if on {
@@ -4510,11 +4604,7 @@ impl App {
                 self.strip_name(s, i),
                 top,
                 fader,
-                if self.is_mini() || self.prefs.hide_readout {
-                    Element::from(space().height(0))
-                } else {
-                    self.readout(s.db, s.muted)
-                },
+                self.value_line(s.db, s.muted, remote, narrow),
                 bottom,
             ]
             .spacing(8)
@@ -4625,26 +4715,18 @@ impl App {
                 },
                 tag,
                 fader,
-                if self.is_mini() || self.prefs.hide_readout {
-                    Element::from(space().height(0))
-                } else {
-                    self.readout(m.db, m.muted)
-                },
+                self.value_line(m.db, m.muted, false, self.slim()),
                 if self.prefs.button_row && !self.is_mini() {
                     // Same height as the one-row keys of the strips.
                     Element::from(
-                        button(
-                            text("M")
-                                .width(Length::Fill)
-                                .size(12)
-                                .font(BOLD)
-                                .color(look_text(if m.muted {
-                                    Look::Danger
-                                } else {
-                                    Look::Secondary
-                                }))
-                                .center(),
-                        )
+                        button(Self::key_icon(
+                            icons::Glyph::Mute,
+                            if m.muted {
+                                Look::Danger
+                            } else {
+                                Look::Secondary
+                            },
+                        ))
                         .width(Length::Fill)
                         .height(28)
                         .padding(0)
@@ -4683,13 +4765,13 @@ impl App {
         let slim = compact && extra.is_none();
         let mut r = row![].spacing(12).align_y(Vertical::Center);
         if !compact {
-            r = r.push(text(label).size(12).font(BOLD).color(muted_color()));
+            r = r.push(text(label).size(12).font(BOLD).color(Self::note_color()));
         }
         if let Some(e) = extra {
             r = r.push(e);
         }
         container(r)
-            .height(if slim { 4 } else { 26 })
+            .height(if slim { 4 } else { 18 })
             .align_y(Vertical::Center)
             .into()
     }
@@ -4727,8 +4809,8 @@ impl App {
                 .height(Length::Fill)
                 .into()
         };
-        container(column![head, strips].spacing(6).height(Length::Fill))
-            .padding([8, 10])
+        container(column![head, strips].spacing(4).height(Length::Fill))
+            .padding(iced::Padding::from([8, 10]).top(3))
             .width(if fill { Length::Fill } else { Length::Shrink })
             .height(Length::Fill)
             .into()
@@ -4803,8 +4885,8 @@ impl App {
         // "+ Programm" opens the programs window; silent programs that left
         // the desk come back with their own small button.
         let add: Element<'_, Message> =
-            button(text("+ Programm").size(12).font(BOLD).color(accent_light()))
-                .padding([4, 12])
+            button(text("+ Programm").size(11).font(BOLD).color(accent_light()))
+                .padding([1, 10])
                 .on_press(Message::Open(Some(Dialog::Apps)))
                 .style(key(Look::Secondary))
                 .into();
@@ -4812,10 +4894,10 @@ impl App {
             row![
                 button(
                     text(format!("{silent} {}", i18n::tr("still")))
-                        .size(12)
+                        .size(11)
                         .color(muted_color())
                 )
-                .padding([4, 10])
+                .padding([1, 8])
                 .on_press(Message::Edit(Edit::ShowSilent))
                 .style(key(Look::Secondary)),
                 add,
@@ -4954,19 +5036,13 @@ impl App {
     /// Small M key of the matrix; red while muted.
     fn m_key(on: bool, msg: Message) -> Element<'static, Message> {
         let look = if on { Look::Danger } else { Look::Secondary };
-        button(
-            text("M")
-                .size(11)
-                .font(BOLD)
-                .color(look_text(look))
-                .center(),
-        )
-        .width(26)
-        .height(24)
-        .padding(0)
-        .on_press(msg)
-        .style(key(look))
-        .into()
+        button(Self::key_icon(icons::Glyph::Mute, look))
+            .width(26)
+            .height(24)
+            .padding(0)
+            .on_press(msg)
+            .style(key(look))
+            .into()
     }
 
     /// Card of the matrix: rounded panel, optional signal edge.
@@ -5037,7 +5113,11 @@ impl App {
                         text(m.note.clone())
                             .size(11)
                             .wrapping(iced::widget::text::Wrapping::None)
-                            .color(if m.note_on { signal() } else { muted_color() }),
+                            .color(if m.note_on {
+                                signal()
+                            } else {
+                                Self::note_color()
+                            }),
                     )
                     .on_press(Message::ToggleRelease(o))
                     .interaction(iced::mouse::Interaction::Pointer),
