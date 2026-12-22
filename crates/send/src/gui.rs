@@ -3,20 +3,16 @@
 
 use std::time::Duration;
 
-use iced::widget::{
-    button, checkbox, column, container, pick_list, progress_bar, row, space, text, text_input,
-};
-use iced::{Color, Element, Length, Subscription, Task, Theme};
+use iced::widget::{button, column, container, progress_bar, row, space, text};
+use iced::{Background, Element, Length, Subscription, Task, Theme};
 
 use crate::link::{self, Found};
 use crate::media;
 use crate::source::{open, pick, sources, Running};
+use crate::style::{
+    self, accent, border, card_bg, danger, muted_color, signal, text_color, Look, BOLD,
+};
 use crate::update;
-
-const ORANGE: Color = Color::from_rgb(1.0, 0.541, 0.122);
-const GREEN: Color = Color::from_rgb(0.0, 0.902, 0.463);
-const RED: Color = Color::from_rgb(0.878, 0.322, 0.294);
-const MUTED: Color = Color::from_rgb(0.62, 0.65, 0.69);
 
 /// What the window remembers between runs: sound, computer, typed address.
 #[derive(Default)]
@@ -162,18 +158,17 @@ pub fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// The Faderust look: black ground, orange accent, signal green for "ok".
+/// The Faderust look: the same palette functions the mixer uses.
 fn theme(_: &Sender) -> Theme {
-    let rgb = |r: u8, g: u8, b: u8| Color::from_rgb8(r, g, b);
     Theme::custom(
         "Faderust".to_string(),
         iced::theme::Palette {
-            background: Color::BLACK,
-            text: rgb(236, 238, 241),
-            primary: ORANGE,
-            success: GREEN,
-            warning: rgb(226, 177, 60),
-            danger: RED,
+            background: style::bg(),
+            text: text_color(),
+            primary: accent(),
+            success: signal(),
+            warning: style::amber(),
+            danger: danger(),
         },
     )
 }
@@ -461,18 +456,21 @@ fn begin(s: &mut Sender, found: Found, token: String, key: String) -> Task<Messa
 /// A dark card with a small heading.
 fn card<'a>(title: &'a str, body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(
-        column![text(title).size(12).color(MUTED), body.into()]
-            .spacing(10)
-            .width(Length::Fill),
+        column![
+            text(title).size(12).font(BOLD).color(muted_color()),
+            body.into()
+        ]
+        .spacing(10)
+        .width(Length::Fill),
     )
     .padding(14)
     .width(Length::Fill)
     .style(|_| container::Style {
-        background: Some(Color::from_rgb8(18, 19, 22).into()),
+        background: Some(Background::Color(card_bg())),
         border: iced::Border {
-            color: Color::from_rgb8(46, 49, 56),
+            color: border(),
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 4.0.into(),
         },
         ..container::Style::default()
     })
@@ -488,18 +486,18 @@ fn view(s: &Sender) -> Element<'_, Message> {
             .is_some_and(|c| !s.saved.iter().any(|(n, _, _)| n == c));
 
     let header = row![
-        text("Faderust").size(26).color(ORANGE),
-        text("Sender").size(26).color(MUTED),
+        text("FADERUST").size(13).font(BOLD).color(text_color()),
+        text("SENDER").size(13).font(BOLD).color(accent()),
         space::horizontal(),
         text(format!("v{}", env!("CARGO_PKG_VERSION")))
             .size(12)
-            .color(MUTED),
+            .color(muted_color()),
     ]
     .spacing(8)
     .align_y(iced::Alignment::Center);
 
     let mut source = column![
-        pick_list(s.devices.clone(), s.device.clone(), Message::Device)
+        style::pick(s.devices.clone(), s.device.clone(), Message::Device)
             .placeholder("Kein Ausgang gefunden")
             .width(Length::Fill)
     ]
@@ -508,42 +506,52 @@ fn view(s: &Sender) -> Element<'_, Message> {
         // The bar shows that sound is going out, like the LEDs in Faderust.
         source = source.push(progress_bar(0.0..=1.0, s.level.sqrt()).girth(8).style(
             |_: &Theme| progress_bar::Style {
-                background: Color::from_rgb8(30, 32, 37).into(),
-                bar: GREEN.into(),
+                background: Background::Color(style::well()),
+                bar: Background::Color(signal()),
                 border: iced::Border {
-                    radius: 4.0.into(),
-                    ..iced::Border::default()
+                    color: border(),
+                    width: 1.0,
+                    radius: 2.0.into(),
                 },
             },
         ));
     }
 
-    let dot = |on: bool| text("●").size(14).color(if on { GREEN } else { MUTED });
+    let dot = |on: bool| {
+        text("●")
+            .size(14)
+            .color(if on { signal() } else { muted_color() })
+    };
     let mut target = column![row![
         dot(!s.found.is_empty()),
-        pick_list(computers, s.computer.clone(), Message::Computer)
+        style::pick(computers, s.computer.clone(), Message::Computer)
             .placeholder(if s.searching {
                 "Suche …"
             } else {
                 "Nichts gefunden"
             })
             .width(Length::Fill),
-        button(text(if s.searching { "…" } else { "Suchen" }).size(14))
-            .on_press_maybe((!s.searching).then_some(Message::Search)),
+        button(
+            text(if s.searching { "…" } else { "Suchen" })
+                .size(13)
+                .font(BOLD)
+        )
+        .style(style::flat(Look::Secondary))
+        .on_press_maybe((!s.searching).then_some(Message::Search)),
     ]
     .spacing(8)
     .align_y(iced::Alignment::Center)]
     .spacing(10);
     if need_code {
         target = target.push(
-            text_input("Code aus Faderust (6 Ziffern)", &s.code)
+            style::input("Code aus Faderust (6 Ziffern)", &s.code)
                 .on_input(Message::Code)
                 .on_submit(Message::Start)
                 .width(Length::Fill),
         );
     }
     target = target.push(
-        text_input(
+        style::input(
             "IP, falls Faderust nicht gefunden wird (optional)",
             &s.address,
         )
@@ -554,45 +562,59 @@ fn view(s: &Sender) -> Element<'_, Message> {
     );
 
     let media_button = sending.then(|| {
-        button(text("Windows: Pause / Weiter").size(14))
-            .style(button::secondary)
+        button(text("Windows: Pause / Weiter").size(13).font(BOLD))
+            .style(style::flat(Look::Secondary))
             .on_press(Message::RemoteMedia)
     });
     let go = if sending {
-        button(text("Stopp").size(18).width(Length::Fill).center())
-            .style(button::danger)
-            .on_press(Message::Stop)
+        button(
+            text("STOPP")
+                .size(15)
+                .font(BOLD)
+                .width(Length::Fill)
+                .center(),
+        )
+        .style(style::key(Look::Danger))
+        .on_press(Message::Stop)
     } else {
-        button(text("Start").size(18).width(Length::Fill).center())
-            .style(button::primary)
-            .on_press_maybe(
-                (s.computer.is_some() && !s.devices.is_empty()).then_some(Message::Start),
-            )
+        button(
+            text("START")
+                .size(15)
+                .font(BOLD)
+                .width(Length::Fill)
+                .center(),
+        )
+        .style(style::key(Look::Primary))
+        .on_press_maybe((s.computer.is_some() && !s.devices.is_empty()).then_some(Message::Start))
     }
     .width(Length::Fill)
     .padding(10);
 
     let colour = match s.tone {
-        Tone::Info => MUTED,
-        Tone::Good => GREEN,
-        Tone::Bad => RED,
+        Tone::Info => muted_color(),
+        Tone::Good => signal(),
+        Tone::Bad => danger(),
     };
-    let status = text(s.status.clone()).size(14).color(colour);
+    let status = text(s.status.clone()).size(13).color(colour);
 
     let update_button = match &s.update {
-        Some(u) => button(text(format!("Installieren {}", u.version)).size(13))
-            .style(button::primary)
-            .on_press(Message::Install),
-        None => button(text("Nach Updates suchen").size(13))
-            .style(button::secondary)
+        Some(u) => button(
+            text(format!("Installieren {}", u.version))
+                .size(12)
+                .font(BOLD),
+        )
+        .style(style::flat(Look::Primary))
+        .on_press(Message::Install),
+        None => button(text("Nach Updates suchen").size(12).font(BOLD))
+            .style(style::flat(Look::Secondary))
             .on_press_maybe((!s.checking).then_some(Message::Check)),
     };
     let footer = row![
         update_button,
-        checkbox(s.test_channel)
+        style::check(s.test_channel)
             .label("Testversionen")
             .size(16)
-            .text_size(13)
+            .text_size(12)
             .on_toggle(Message::TestChannel),
     ]
     .spacing(16)

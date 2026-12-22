@@ -1330,6 +1330,7 @@ version = "0.8.10"
 dependencies = [
  "base64",
  "cpal",
+ "faderust-core",
  "faderust-engine",
  "iced",
  "minisign-verify",

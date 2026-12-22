@@ -14,6 +14,10 @@ mod gui;
 mod link;
 mod media;
 mod source;
+/// The very file Faderust draws with, so both windows look the same.
+#[path = "../../gui/src/style.rs"]
+#[allow(dead_code)]
+mod style;
 mod update;
 
 use source::{open, pick, sources};

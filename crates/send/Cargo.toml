@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 faderust-engine = { path = "../engine" }
+faderust-core = { path = "../core" }
 cpal = "0.18"
 base64 = "0.23"
 minisign-verify = "0.3"
