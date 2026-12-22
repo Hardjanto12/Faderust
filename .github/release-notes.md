@@ -8,9 +8,9 @@
 
 ## Installation
 
-Download and run `Faderust_*_x64-setup.exe` (no admin rights needed). SmartScreen warns because the setup is not signed: "More info" → "Run anyway". If you already have Faderust, the update arrives inside the app.
+Download and run `Faderust_*_x64-setup.exe` (no admin rights needed). SmartScreen warns because the setup is not signed: "More info" → "Run anyway". If you already have Faderust, the update arrives inside the app. The same program is also there as `Faderust_*_x64.msi` (per user, same folder; the in-app updater keeps using the setup).
 
-`faderust-send` (Linux): download `faderust-send-linux-x86_64.tar.gz`, extract it and put `faderust-send` in your PATH.
+`faderust-send` (Linux): download `faderust-send-linux-x86_64.tar.gz`, extract it and put `faderust-send` in your PATH. `faderust-send` (Windows): `faderust-send-windows-x86_64.zip`, extract and run `faderust-send.exe`.
 
 Stream Deck (optional): double-click `com.niklas970.faderust.streamDeckPlugin`, or after the update click "Update plugin" under "Devices" in Faderust.
 
@@ -31,9 +31,9 @@ All features and a guide are in the [README](https://github.com/Niklas970/faderu
 
 ## Installation (DE)
 
-Das Setup `Faderust_*_x64-setup.exe` herunterladen und starten (keine Admin-Rechte nötig). SmartScreen warnt, weil das Setup nicht signiert ist: „Weitere Informationen“ → „Trotzdem ausführen“. Wer Faderust schon hat, bekommt das Update in der App.
+Das Setup `Faderust_*_x64-setup.exe` herunterladen und starten (keine Admin-Rechte nötig). SmartScreen warnt, weil das Setup nicht signiert ist: „Weitere Informationen“ → „Trotzdem ausführen“. Wer Faderust schon hat, bekommt das Update in der App. Dasselbe Programm gibt es auch als `Faderust_*_x64.msi` (pro Benutzer, gleicher Ordner; die App aktualisiert sich weiter über das Setup).
 
-`faderust-send` (Linux): `faderust-send-linux-x86_64.tar.gz` entpacken und `faderust-send` in den PATH legen.
+`faderust-send` (Linux): `faderust-send-linux-x86_64.tar.gz` entpacken und `faderust-send` in den PATH legen. `faderust-send` (Windows): `faderust-send-windows-x86_64.zip` entpacken und `faderust-send.exe` starten.
 
 Stream Deck (optional): das Plugin `com.niklas970.faderust.streamDeckPlugin` doppelt anklicken, oder nach dem Update unter Geräte „Plugin aktualisieren“ wählen.
 

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Faderust as an MSI (WiX v5). Built by the release workflow:
+       wix build -arch x64 -d Version=0.8.10 -d Exe=faderust.exe -d Resources=<folder> -d Icon=icon.ico faderust.wxs
+     Per user (no administrator rights) and into the same folder as the setup,
+     so MSI and setup replace each other. The in-app updater uses the setup. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Faderust" Manufacturer="Niklas970" Version="$(Version)"
+           UpgradeCode="6f1c2a52-8d0e-4b6e-9c3a-5d7a4f0b9e21" Scope="perUser" Language="1033">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Faderust is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="faderust.ico" SourceFile="$(Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="faderust.ico" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Faderust">
+        <Directory Id="ResourcesDir" Name="resources" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Faderust" Level="1">
+      <Component Id="AppExe" Directory="INSTALLFOLDER" Bitness="always64">
+        <File Id="FaderustExe" Source="$(Exe)" Name="faderust.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut" Name="Faderust" Directory="ProgramMenuFolder"
+                    WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+        </File>
+      </Component>
+      <Files Include="$(Resources)\*" Directory="ResourcesDir" />
+    </Feature>
+  </Package>
+</Wix>

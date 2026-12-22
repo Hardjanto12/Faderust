@@ -72,6 +72,19 @@ jobs:
             "-DRESOURCES=$(cygpath -aw stage/resources)" \
             "-DOUTFILE=$(cygpath -w "$PWD/Faderust_${VERSION}_x64-setup.exe")" \
             installer/faderust.nsi
+      # The same program as an MSI (per user, same folder as the setup). The
+      # in-app updater keeps using the setup.
+      - name: Build MSI
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          export PATH="$PATH:$USERPROFILE/.dotnet/tools"
+          wix build -arch x64 \
+            -d "Version=$VERSION" \
+            -d "Exe=$(cygpath -aw target/release/faderust.exe)" \
+            -d "Resources=$(cygpath -aw stage/resources)" \
+            -d "Icon=$(cygpath -aw installer/icon.ico)" \
+            -o "Faderust_${VERSION}_x64.msi" \
+            installer/faderust.wxs
       # The in-app updater checks this signature. Pull request runs do not get
       # the key (they only prove the build); forks have none.
       - name: Sign setup
@@ -86,14 +99,16 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: faderust-setup
-          path: Faderust_*_x64-setup.exe
+          path: |
+            Faderust_*_x64-setup.exe
+            Faderust_*_x64.msi
           if-no-files-found: error
       # Everything the release job publishes, in one place.
       - name: Collect release files
         if: github.event_name != 'pull_request'
         run: |
           mkdir release
-          cp Faderust_*_x64-setup.exe Faderust_*_x64-setup.exe.sig release/
+          cp Faderust_*_x64-setup.exe Faderust_*_x64-setup.exe.sig Faderust_*_x64.msi release/
           cp streamdeck/dist/*.streamDeckPlugin release/
       - uses: actions/upload-artifact@v7
         if: github.event_name != 'pull_request'
@@ -102,8 +117,8 @@ jobs:
           path: release/*
           if-no-files-found: error
 
-  # faderust-send: sends a microphone to Faderust on another computer. Built
-  # for Linux (macOS is not built for now).
+  # faderust-send: sends the computer's sound to Faderust on another computer.
+  # Built for Linux and Windows (macOS is not built for now).
   send:
     strategy:
       fail-fast: false
@@ -111,22 +126,36 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux-x86_64
+          - os: windows-latest
+            name: windows-x86_64
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: "Linux: ALSA headers"
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      - name: Build (Linux)
+      - name: Build
         run: cargo build --release -p faderust-send
-      - name: Pack
+      - name: Pack (Linux)
+        if: runner.os == 'Linux'
         run: |
           mkdir pack
           cp target/release/faderust-send pack/
           tar -czf faderust-send-${{ matrix.name }}.tar.gz -C pack faderust-send
-      # The sender's own updater checks this signature with the Faderust key.
+      - name: Pack (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          mkdir pack
+          cp target/release/faderust-send.exe pack/
+          7z a -tzip faderust-send-${{ matrix.name }}.zip ./pack/faderust-send.exe
+      # The sender's own updater (Linux) checks this signature with the Faderust key.
       - name: Sign the archive
+        if: runner.os == 'Linux'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
@@ -136,7 +165,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: send-${{ matrix.name }}
-          path: faderust-send-*.tar.gz*
+          path: |
+            faderust-send-*.tar.gz*
+            faderust-send-*.zip
           if-no-files-found: error
 
   # Separate job so only it can write to the repository.
@@ -177,7 +208,7 @@ jobs:
             > latest.json
           # Not a prerelease: the updater only sees the latest full release.
           gh release create "$TAG" "$setup" "$setup.sig" latest.json \
-            *.streamDeckPlugin *.tar.gz *.tar.gz.sig \
+            *.streamDeckPlugin *.msi *.tar.gz *.tar.gz.sig *.zip \
             --title "$TITLE" \
             --notes-file "$GITHUB_WORKSPACE/.github/release-notes.md" \
             --target "$GITHUB_SHA" \
