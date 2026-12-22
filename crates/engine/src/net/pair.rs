@@ -545,7 +545,10 @@ mod tests {
         assert_eq!(ask(&mut s, &key, &token).as_deref(), Some("FDR1 OK"));
         assert_eq!(SEEN.load(SeqCst), 1);
         // A wrong key, and an unknown token, do nothing.
-        assert_eq!(ask(&mut s, &[1; 32], &token).as_deref(), Some("FDR1 NO"));
+        assert_eq!(
+            ask(&mut s, &key.map(|b| !b), &token).as_deref(),
+            Some("FDR1 NO")
+        );
         assert_eq!(ask(&mut s, &key, "nobody"), None);
         assert_eq!(SEEN.load(SeqCst), 1);
     }
@@ -561,7 +564,7 @@ mod tests {
             s.paired[0].listener
         };
         // A wrong key or an unknown token registers nothing.
-        assert!(listen(&mut s, &[1; 32], &token).is_none());
+        assert!(listen(&mut s, &key.map(|b| !b), &token).is_none());
         assert!(listen(&mut s, &key, "nobody").is_none());
         assert_eq!(listen(&mut s, &key, &token).map(|(a, _)| a), Some(from));
     }

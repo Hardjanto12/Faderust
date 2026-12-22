@@ -155,54 +155,66 @@ fn open_at(to: To, key: &[u8; 32], hex: &str, last: &mut u64, now: u64) -> Optio
 mod tests {
     use super::*;
 
-    const KEY: [u8; 32] = [7; 32];
+    /// A fresh key for each test: none is written down here.
+    fn key() -> [u8; 32] {
+        use std::hash::{BuildHasher, RandomState};
+        let random = RandomState::new();
+        std::array::from_fn(|i| random.hash_one(i) as u8)
+    }
 
     #[test]
     fn a_command_goes_through_once() {
-        let msg = message_at(To::Sender, "tok", &KEY, Cmd::Toggle, 1_000_000).unwrap();
+        let key = key();
+        let msg = message_at(To::Sender, "tok", &key, Cmd::Toggle, 1_000_000).unwrap();
         let (token, hex) = parse_message(&msg).unwrap();
         assert_eq!(token, "tok");
         let mut last = 0;
         assert_eq!(
-            open_at(To::Sender, &KEY, hex, &mut last, 1_000_500),
+            open_at(To::Sender, &key, hex, &mut last, 1_000_500),
             Some(Cmd::Toggle)
         );
         // The same message again is a replay.
-        assert_eq!(open_at(To::Sender, &KEY, hex, &mut last, 1_000_600), None);
+        assert_eq!(open_at(To::Sender, &key, hex, &mut last, 1_000_600), None);
     }
 
     #[test]
     fn an_old_command_is_refused() {
-        let msg = message_at(To::Faderust, "tok", &KEY, Cmd::Pause, 1_000_000).unwrap();
+        let key = key();
+        let msg = message_at(To::Faderust, "tok", &key, Cmd::Pause, 1_000_000).unwrap();
         let (_, hex) = parse_message(&msg).unwrap();
         assert_eq!(
-            open_at(To::Faderust, &KEY, hex, &mut 0, 1_000_000 + WINDOW_MS + 1),
+            open_at(To::Faderust, &key, hex, &mut 0, 1_000_000 + WINDOW_MS + 1),
             None
         );
     }
 
     #[test]
     fn the_direction_and_the_key_matter() {
-        let msg = message_at(To::Sender, "tok", &KEY, Cmd::Play, 5_000).unwrap();
+        let key = key();
+        let msg = message_at(To::Sender, "tok", &key, Cmd::Play, 5_000).unwrap();
         let (_, hex) = parse_message(&msg).unwrap();
-        assert_eq!(open_at(To::Faderust, &KEY, hex, &mut 0, 5_000), None);
-        assert_eq!(open_at(To::Sender, &[8; 32], hex, &mut 0, 5_000), None);
+        assert_eq!(open_at(To::Faderust, &key, hex, &mut 0, 5_000), None);
         assert_eq!(
-            open_at(To::Sender, &KEY, hex, &mut 0, 5_000),
+            open_at(To::Sender, &key.map(|b| !b), hex, &mut 0, 5_000),
+            None
+        );
+        assert_eq!(
+            open_at(To::Sender, &key, hex, &mut 0, 5_000),
             Some(Cmd::Play)
         );
     }
 
     #[test]
     fn a_listen_announcement_goes_through_once() {
-        let msg = listen_message_at("tok", &KEY, 1_000_000).unwrap();
+        let key = key();
+        let msg = listen_message_at("tok", &key, 1_000_000).unwrap();
         let hex = msg.rsplit(' ').next().unwrap();
         let mut last = 0;
-        assert!(open_listen_at(&KEY, hex, &mut last, 1_000_100));
-        assert!(!open_listen_at(&KEY, hex, &mut last, 1_000_200));
-        assert!(!open_listen_at(&[8; 32], hex, &mut 0, 1_000_100));
+        assert!(open_listen_at(&key, hex, &mut last, 1_000_100));
+        assert!(!open_listen_at(&key, hex, &mut last, 1_000_200));
+        assert!(!open_listen_at(&key.map(|b| !b), hex, &mut 0, 1_000_100));
         assert!(!open_listen_at(
-            &KEY,
+            &key,
             hex,
             &mut 0,
             1_000_000 + WINDOW_MS + 1
