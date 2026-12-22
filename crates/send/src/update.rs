@@ -10,7 +10,8 @@ use base64::Engine as _;
 
 /// The release signing key, the same one Faderust checks its setup with.
 const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg2QkYyMEVDMUZBNjkzNkEKUldScWs2WWY3Q0MvaHBVK25RbzlRMXBaUXN0NTJPVTcvTW5YTWt4aWNtOFRhdU1vT0pCU0N0R20K";
-const RELEASE_API: &str = "https://api.github.com/repos/Niklas970/faderust/releases/latest";
+/// The same file the Faderust updater reads; its `sender` entry is ours.
+const LATEST: &str = "https://github.com/Niklas970/faderust/releases/latest/download/latest.json";
 /// Every build of main is pushed to this package (GitHub container registry)
 /// under the tag "main"; a real release deletes the package again.
 const REGISTRY: &str = "https://ghcr.io/v2/niklas970/faderust-send-test";
@@ -18,7 +19,6 @@ const TOKEN_URL: &str =
     "https://ghcr.io/token?service=ghcr.io&scope=repository:niklas970/faderust-send-test:pull";
 const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 const TEST_TAG: &str = "main";
-const ASSET: &str = "faderust-send-linux-x86_64.tar.gz";
 
 /// A newer sender that can be installed.
 #[derive(Debug, Clone)]
@@ -28,11 +28,11 @@ pub struct Update {
     files: Files,
 }
 
-/// Where the archive and its signature come from.
+/// Where the program and its signature come from.
 #[derive(Debug, Clone)]
 enum Files {
-    /// Assets of a release.
-    Release { url: String, sig_url: String },
+    /// The program of a release; the signature stands in `latest.json`.
+    Release { url: String, signature: String },
     /// Blobs (by digest) of the test package.
     Package { archive: String, sig: String },
 }
@@ -76,7 +76,7 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
         .args([
             "-fsSL",
             "--max-time",
-            "60",
+            "300",
             "-H",
             "User-Agent: faderust-send",
             url,
@@ -103,34 +103,25 @@ fn newer(a: &str, b: &str) -> bool {
     numbers(a) > numbers(b)
 }
 
-fn asset_urls(json: &serde_json::Value) -> Option<(String, String)> {
-    let assets = json.get("assets")?.as_array()?;
-    let find = |name: &str| {
-        assets
-            .iter()
-            .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(name))
-            .and_then(|a| a.get("browser_download_url"))
-            .and_then(|u| u.as_str())
-            .map(str::to_string)
-    };
-    Some((find(ASSET)?, find(&format!("{ASSET}.sig"))?))
+/// Version, download and signature of the sender in a release's `latest.json`.
+fn release_entry(json: &str) -> Result<(String, Option<(String, String)>), String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let version = v["version"].as_str().ok_or("keine Version gefunden")?;
+    let entry = v["sender"]["url"]
+        .as_str()
+        .zip(v["sender"]["signature"].as_str())
+        .map(|(u, s)| (u.to_string(), s.to_string()));
+    Ok((version.to_string(), entry))
 }
 
 /// The newer build on offer, if any. Blocking: call it off the window thread.
 pub fn check() -> Result<Option<Update>, String> {
-    let stable = serde_json::from_slice::<serde_json::Value>(&fetch(RELEASE_API)?)
-        .map_err(|e| e.to_string())?;
-    let tag = stable
-        .get("tag_name")
-        .and_then(|t| t.as_str())
-        .ok_or("keine Version gefunden")?
-        .to_string();
-    let version = tag.trim_start_matches('v').to_string();
+    let (version, entry) = release_entry(&String::from_utf8_lossy(&fetch(LATEST)?))?;
     if newer(&version, env!("CARGO_PKG_VERSION")) {
-        if let Some((url, sig_url)) = asset_urls(&stable) {
+        if let Some((url, signature)) = entry {
             return Ok(Some(Update {
                 version,
-                files: Files::Release { url, sig_url },
+                files: Files::Release { url, signature },
             }));
         }
     }
@@ -231,8 +222,8 @@ fn check_package() -> Result<Option<Update>, String> {
 /// Downloads, checks and installs the update. The program is replaced in
 /// place and must then be started again.
 pub fn install(update: &Update) -> Result<PathBuf, String> {
-    let (archive, sig_text) = match &update.files {
-        Files::Release { url, sig_url } => (fetch(url)?, fetch(sig_url)?),
+    let (download, sig_text) = match &update.files {
+        Files::Release { url, signature } => (fetch(url)?, signature.clone().into_bytes()),
         Files::Package { archive, sig } => {
             let token = registry_token()?;
             (
@@ -241,7 +232,7 @@ pub fn install(update: &Update) -> Result<PathBuf, String> {
             )
         }
     };
-    verify(&archive, &sig_text)?;
+    verify(&download, &sig_text)?;
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("no folder for the program")?;
@@ -249,21 +240,26 @@ pub fn install(update: &Update) -> Result<PathBuf, String> {
     let work = dir.join(".faderust-send-update");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let file = work.join("archive.tar.gz");
-    std::fs::write(&file, &archive).map_err(|e| e.to_string())?;
-    let status = Command::new("tar")
-        .arg("xzf")
-        .arg(&file)
-        .arg("-C")
-        .arg(&work)
-        .status()
-        .map_err(|e| format!("tar: {e}"))?;
-    if !status.success() {
-        return Err("Archiv kann nicht entpackt werden".into());
-    }
     let new = work.join("faderust-send");
-    if !new.is_file() {
-        return Err("im Archiv fehlt faderust-send".into());
+    // A release is the program itself, a test build a packed archive.
+    if download.starts_with(&[0x1f, 0x8b]) {
+        let file = work.join("archive.tar.gz");
+        std::fs::write(&file, &download).map_err(|e| e.to_string())?;
+        let status = Command::new("tar")
+            .arg("xzf")
+            .arg(&file)
+            .arg("-C")
+            .arg(&work)
+            .status()
+            .map_err(|e| format!("tar: {e}"))?;
+        if !status.success() {
+            return Err("Archiv kann nicht entpackt werden".into());
+        }
+        if !new.is_file() {
+            return Err("im Archiv fehlt faderust-send".into());
+        }
+    } else {
+        std::fs::write(&new, &download).map_err(|e| e.to_string())?;
     }
     make_executable(&new)?;
     let staged = dir.join(".faderust-send.new");
@@ -313,6 +309,20 @@ mod tests {
         assert!(!newer("0.8.10", "0.8.10"));
         assert!(!newer("0.8.9", "0.8.10"));
         assert!(newer("v1.0.0", "0.9.9"));
+    }
+
+    #[test]
+    fn latest_json_names_the_sender() {
+        let json = r#"{"version":"0.8.11","platforms":{},
+            "sender":{"url":"https://x/faderust-send-linux-x86_64","signature":"c2ln"}}"#;
+        let (version, entry) = release_entry(json).unwrap();
+        assert_eq!(version, "0.8.11");
+        assert_eq!(
+            entry,
+            Some(("https://x/faderust-send-linux-x86_64".into(), "c2ln".into()))
+        );
+        // An older release has no sender entry: nothing to install.
+        assert_eq!(release_entry(r#"{"version":"0.8.10"}"#).unwrap().1, None);
     }
 
     #[test]

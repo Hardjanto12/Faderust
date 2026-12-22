@@ -141,33 +141,24 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Build
         run: cargo build --release -p faderust-send
-      - name: Pack (Linux)
-        if: runner.os == 'Linux'
+      # The programs themselves, nothing to unpack.
+      - name: Name the file
         run: |
-          mkdir pack
-          cp target/release/faderust-send pack/
-          tar -czf faderust-send-${{ matrix.name }}.tar.gz -C pack faderust-send
-      - name: Pack (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          mkdir pack
-          cp target/release/faderust-send.exe pack/
-          7z a -tzip faderust-send-${{ matrix.name }}.zip ./pack/faderust-send.exe
+          ext=""; [ "$RUNNER_OS" = Windows ] && ext=".exe"
+          cp "target/release/faderust-send$ext" "faderust-send-${{ matrix.name }}$ext"
       # The sender's own updater (Linux) checks this signature with the Faderust key.
-      - name: Sign the archive
+      - name: Sign the program
         if: runner.os == 'Linux'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: |
           [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "Signing key missing"; exit 1; }
-          npx --yes @tauri-apps/cli@2.12.4 signer sign faderust-send-${{ matrix.name }}.tar.gz
+          npx --yes @tauri-apps/cli@2.12.4 signer sign faderust-send-${{ matrix.name }}
       - uses: actions/upload-artifact@v7
         with:
           name: send-${{ matrix.name }}
-          path: |
-            faderust-send-*.tar.gz*
-            faderust-send-*.zip
+          path: faderust-send-*
           if-no-files-found: error
 
   # Separate job so only it can write to the repository.
@@ -198,17 +189,22 @@ jobs:
           cd release
           setup=$(ls *-setup.exe)
           [ -f "$setup.sig" ] || { echo "Signing key missing: no updater signature"; exit 1; }
-          # Manifest the in-app updater reads from the latest release.
+          [ -f faderust-send-linux-x86_64.sig ] || { echo "Sender signature missing"; exit 1; }
+          # Manifest the in-app updaters read from the latest release. The
+          # signatures stand in it, so no .sig files are published.
           jq -n \
             --arg version "$(grep -m1 '^version' "$GITHUB_WORKSPACE/Cargo.toml" | sed -E 's/.*"(.*)".*/\1/')" \
             --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg sig "$(cat "$setup.sig")" \
             --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$setup" \
-            '{version: $version, pub_date: $date, notes: "", platforms: {"windows-x86_64": {signature: $sig, url: $url}}}' \
+            --arg send_sig "$(cat faderust-send-linux-x86_64.sig)" \
+            --arg send_url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/faderust-send-linux-x86_64" \
+            '{version: $version, pub_date: $date, notes: "", platforms: {"windows-x86_64": {signature: $sig, url: $url}}, sender: {signature: $send_sig, url: $send_url}}' \
             > latest.json
           # Not a prerelease: the updater only sees the latest full release.
-          gh release create "$TAG" "$setup" "$setup.sig" latest.json \
-            *.streamDeckPlugin *.msi *.tar.gz *.tar.gz.sig *.zip \
+          gh release create "$TAG" "$setup" latest.json \
+            *.streamDeckPlugin *.msi \
+            faderust-send-linux-x86_64 faderust-send-windows-x86_64.exe \
             --title "$TITLE" \
             --notes-file "$GITHUB_WORKSPACE/.github/release-notes.md" \
             --target "$GITHUB_SHA" \
