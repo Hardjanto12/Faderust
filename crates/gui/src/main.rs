@@ -4516,8 +4516,9 @@ impl App {
             foot
         };
         // The network input's strip also pauses and resumes the sender.
-        let remote =
-            i != SAMPLE && s.device == faderust_core::net::ID && !self.prefs.net_paired.is_empty();
+        let remote = i != SAMPLE
+            && faderust_core::net::is_input(&s.device)
+            && !self.prefs.net_paired.is_empty();
         // Mute, effects and echo in one row when the block is on.
         let bottom: Element<'_, Message> = if self.prefs.button_row && !self.is_mini() {
             let cell = |glyph: icons::Glyph,

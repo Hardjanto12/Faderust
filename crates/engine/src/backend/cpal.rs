@@ -109,7 +109,7 @@ impl AudioBackend for CpalBackend {
         });
         list.push(DeviceInfo {
             id: crate::net::ID.into(),
-            name: format!("Netzwerk (VBAN, UDP {})", crate::net::PORT),
+            name: crate::net::name(),
         });
         Ok(list)
     }

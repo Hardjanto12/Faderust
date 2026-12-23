@@ -23,6 +23,17 @@ pub mod secure;
 
 /// Id of the network input.
 pub const ID: &str = "net:vban";
+
+/// The name the input has in the device lists.
+pub fn name() -> String {
+    format!("Netzwerk (VBAN, UDP {PORT})")
+}
+
+/// Whether a configured input device is this one: the device lists save the
+/// name, a hand-written config may hold the id.
+pub fn is_input(device: &str) -> bool {
+    device == ID || device == name()
+}
 /// UDP port VBAN uses by default.
 pub const PORT: u16 = 6980;
 pub const RATE: u32 = 48_000;
@@ -348,6 +359,13 @@ pub fn open(mut data: InputCallback) -> Result<NetStream, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_network_input_is_known_by_id_and_by_listed_name() {
+        assert!(is_input(ID));
+        assert!(is_input("Netzwerk (VBAN, UDP 6980)"));
+        assert!(!is_input("Mikrofon"));
+    }
 
     fn packet(sr_index: u8, channels: u8, format: u8, samples: &[u8], frames: u8) -> Vec<u8> {
         let mut p = b"VBAN".to_vec();
