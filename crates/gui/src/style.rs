@@ -6,7 +6,8 @@ use std::sync::RwLock;
 
 use iced::{Color, Font};
 
-pub const ACCENTS: [(&str, &str, &str); 8] = [
+pub const ACCENTS: [(&str, &str, &str); 9] = [
+    ("Orange", "Orange", DEFAULT_ACCENT),
     ("Kupfer", "Copper", "#d9834f"),
     ("Bernstein", "Amber", "#e0a43a"),
     ("Rot", "Red", "#e0605a"),
@@ -159,10 +160,38 @@ pub fn frame_color() -> Color {
 
 /// Sets the palette; `mode` is "dark", "light" or "system".
 pub fn set_theme(mode: &str, accent: &str, signal: &str) {
+    let pal = palette(mode, accent, signal);
+    if let Ok(mut p) = PALETTE.write() {
+        *p = Some(pal);
+    }
+}
+
+/// The colours a design tile shows.
+#[derive(Clone, Copy)]
+pub struct DesignColors {
+    pub bg: Color,
+    pub text: Color,
+    pub accent: Color,
+    pub signal: Color,
+}
+
+/// What a design would look like, without taking it into use.
+pub fn design_colors(mode: &str, accent: &str, signal: &str) -> DesignColors {
+    let p = palette(mode, accent, signal);
+    DesignColors {
+        bg: p.bg,
+        text: p.text,
+        accent: p.accent,
+        signal: p.signal,
+    }
+}
+
+fn palette(mode: &str, accent: &str, signal: &str) -> Palette {
     let light = match mode {
         "light" | "paper" => true,
-        "dark" => false,
-        _ => system_light(),
+        "system" => system_light(),
+        // Every other design is dark, whatever Windows prefers.
+        _ => false,
     };
     // A design brings its own accent unless one was chosen by hand.
     let own = match mode {
@@ -280,9 +309,7 @@ pub fn set_theme(mode: &str, accent: &str, signal: &str) {
         }
         _ => {}
     }
-    if let Ok(mut p) = PALETTE.write() {
-        *p = Some(pal);
-    }
+    pal
 }
 
 fn pal() -> Palette {

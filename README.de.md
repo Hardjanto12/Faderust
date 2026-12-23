@@ -55,9 +55,8 @@
 - **Mini-Mixer im Tray (optional).** Unter „Design“ lässt sich einstellen, dass ein Klick aufs Tray-Symbol einen kleinen Mixer unten rechts über der Taskbar öffnet. Er schließt sich beim Klick daneben.
 - **Lautstärke-Anzeige (optional).** Ändert das Stream Deck einen Pegel oder schaltet stumm, erscheint kurz unten am Bildschirm Name und neuer Wert. Die Anzeige nimmt keinen Fokus, lässt Klicks durch und ist unter „Design“ abschaltbar.
 - **Echo und Soundboard.** Echo als Effekt pro Eingang (Slapback, Raum, Hall) und ein Soundboard, das WAV- und MP3-Dateien auf einem eigenen Streifen abspielt.
-- **Design nach Geschmack.** Viele Designs (Dunkel, Hell, Carbon, Mitternacht, Sonnenuntergang, Terminal-Grün, Papier und mehr), Kappen-Stile, Pegel-Formen, Dichte sowie eigene Akzent- und Signalfarben. Die Vorschau im Design-Fenster zeigt jede Änderung sofort, ein Profil speichert das ganze Design unter einem Namen.
+- **Design nach Geschmack.** Viele Designs (Dunkel, Hell, Carbon, Mitternacht, Sonnenuntergang, Terminal-Grün, Papier und mehr), Kappen-Stile, Pegel-Formen, Dichte sowie eigene Akzent- und Signalfarben. Die Vorschau unter „Einstellungen → Aussehen → Anpassen“ zeigt jede Änderung sofort, ein Profil speichert das ganze Design unter einem Namen.
 - **Meldungen als Karten.** Hinweise erscheinen oben rechts als kleine Karten, die von selbst verschwinden.
-- **Design markieren für Rückmeldungen.** Unter „Geräte → Erweitert“ markierst du Bereiche in einem Screenshot des Fensters, schreibst Notizen und kopierst Bild und Liste in die Zwischenablage, um sie mit einem Wunsch zu schicken.
 
 ## Ansichten
 

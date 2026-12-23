@@ -19,8 +19,6 @@ pub enum Glyph {
     Bookmark,
     /// Three sliders (devices).
     Sliders,
-    /// A half-filled disc (design).
-    Disc,
     /// A music note (soundboard).
     Note,
     /// A microphone, a globe (browser), a gamepad and a speech bubble (chat):
@@ -334,20 +332,6 @@ impl<M> canvas::Program<M> for Icon {
             Glyph::WinClose => {
                 f.stroke(&Path::line(p(3.5, 3.5), p(12.5, 12.5)), line);
                 f.stroke(&Path::line(p(12.5, 3.5), p(3.5, 12.5)), line);
-            }
-            Glyph::Disc => {
-                let ring = Path::circle(p(8.0, 8.0), 6.3 * k);
-                f.stroke(&ring, line);
-                let half = Path::new(|b| {
-                    b.arc(canvas::path::Arc {
-                        center: p(8.0, 8.0),
-                        radius: 6.3 * k,
-                        start_angle: iced::Radians(-std::f32::consts::FRAC_PI_2),
-                        end_angle: iced::Radians(std::f32::consts::FRAC_PI_2),
-                    });
-                    b.close();
-                });
-                f.fill(&half, Fill::from(self.color));
             }
         }
         vec![f.into_geometry()]

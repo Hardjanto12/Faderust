@@ -11,14 +11,12 @@
 //! `FADERUST_SHOT=out.png` saves one screenshot after a moment and exits;
 //! `FADERUST_VIEW=matrix` and `FADERUST_DIALOG=<name>` and `FADERUST_MINI=1` pick what it shows.
 
-mod clip;
 mod cpu;
 mod dialogs;
 mod fader;
 mod files;
 mod i18n;
 mod icons;
-mod markup;
 mod media;
 mod osd;
 mod picker;
@@ -284,14 +282,12 @@ pub enum Dialog {
     Presets,
     Windows,
     Settings,
-    Design,
     Apps,
     Log,
     Selftest,
     Soundboard,
     Help,
     Fx(usize),
-    Markup,
 }
 
 pub struct App {
@@ -310,8 +306,6 @@ pub struct App {
     max_dialog: bool,
     /// Its width, so the navigation can shrink to icons when it is narrow.
     dialog_w: f32,
-    /// Picture of the desk with the areas marked on it.
-    markup: Option<markup::Markup>,
     popup_at: Option<Instant>,
     /// The main window was hidden when the popup opened, and goes back to
     /// hidden when it closes (the engine only sends levels while shown).
@@ -366,6 +360,10 @@ pub struct App {
     pub part_input: Option<(style::Part, String)>,
     /// Tab shown in the design dialog: 0 look, 1 colours, 2 general.
     pub design_tab: u8,
+    /// "Reset the design" was pressed once and waits for the second press.
+    pub reset_armed: bool,
+    /// The appearance page lists every design, not only the three basic ones.
+    pub all_designs: bool,
     /// Tab shown in the devices dialog: 0 devices, 1 connections, 2 advanced.
     pub devices_tab: u8,
     /// Name typed for a new design profile.
@@ -551,14 +549,13 @@ pub enum Edit {
     ZeroMark(bool),
     ReadoutDisplay(bool),
     MatrixMeters(bool),
-    CapSquare(bool),
+    CapShape(u8),
     Scale(bool),
     Glow(bool),
     OneColor(bool),
     AccentCap(bool),
     CapValue(bool),
     ThinTrack(bool),
-    GripCap(bool),
     MeterLine(bool),
     StripColors(bool),
     StripHead(bool),
@@ -568,20 +565,20 @@ pub enum Edit {
     HideReadout(bool),
     ButtonRow(bool),
     SlimStrips(bool),
-    SlimScroll(bool),
     ButtonLook(&'static str),
     DesignTab(u8),
     DevicesTab(u8),
     /// Moves a strip one place left (-1) or right (1) on the desk.
-    MoveStrip(usize, i8),
-    SortStrips(bool),
     MeterLook(u8),
     /// Shape of the meter: 0 bar, 1 segments, 2 dots, 3 blocks, 4 line.
     MeterForm(u8),
     Density(u8),
-    GlideSpeed(u8),
     ProfileName(String),
     ProfileSave,
+    ResetAsk(bool),
+    ResetDesign,
+    Style(u8),
+    AllDesigns(bool),
     ProfileLoad(String),
     ProfileDelete(String),
     /// Takes all looks of the design back to the defaults.
@@ -607,15 +604,6 @@ pub enum Edit {
     SavePreset,
     LoadPreset(String),
     ExportPreset(String),
-    /// Takes a picture of the desk and opens the marking window.
-    MarkupStart,
-    /// A new area (fractions of the picture: x0, y0, x1, y1).
-    MarkupAdd([f32; 4]),
-    MarkupNote(usize, String),
-    MarkupDelete(usize),
-    MarkupClear,
-    /// Picture with the areas and the list onto the clipboard.
-    MarkupCopy,
     ImportPreset,
     DeletePreset(String),
     Soundboard(bool),
@@ -700,8 +688,6 @@ pub enum Message {
     /// Refreshes the list of open programs (only while "Beendete" is chosen).
     PollApps,
     Shot(window::Screenshot),
-    /// Picture of the desk for the marking window.
-    MarkupShot(window::Screenshot),
     Id(Option<window::Id>),
     Loaded(Loaded),
     Failed(String),
@@ -720,10 +706,7 @@ impl Message {
                 | Message::ToggleRelease(SAMPLE)
                 | Message::Open(Some(Dialog::Fx(SAMPLE)))
                 | Message::Edit(
-                    Edit::Dismiss(SAMPLE)
-                        | Edit::MoveStrip(SAMPLE, _)
-                        | Edit::Echo(SAMPLE, _)
-                        | Edit::HideOut(SAMPLE, _)
+                    Edit::Dismiss(SAMPLE) | Edit::Echo(SAMPLE, _) | Edit::HideOut(SAMPLE, _)
                 )
         )
     }
@@ -872,6 +855,9 @@ fn peak_step(peak: &mut f32, hold: &mut f32, shown: f32, dt: f32) {
 
 /// Glides the drawn fader position towards the real one with a critically
 /// damped spring (soft start, soft stop); true while it moves.
+/// Seconds a fader takes to glide to a new place.
+const GLIDE_SMOOTH: f32 = 0.08;
+
 fn glide(pos: &mut f32, vel: &mut f32, db: f32, dt: f32, smooth: f32) -> bool {
     let want = scale::to_pos(db);
     if *pos == want {
@@ -1342,9 +1328,8 @@ impl App {
         match (self.dialog, self.dialog_win) {
             (Some(d), None) => {
                 let size = match d {
-                    Dialog::Design | Dialog::Markup => Size::new(1320.0, 840.0),
                     Dialog::Fx(_) => Size::new(1120.0, 820.0),
-                    Dialog::Settings => Size::new(1120.0, 820.0),
+                    Dialog::Settings => Size::new(1200.0, 820.0),
                     Dialog::Log | Dialog::Selftest => Size::new(900.0, 700.0),
                     _ => Size::new(820.0, 720.0),
                 };
@@ -1395,15 +1380,13 @@ impl App {
         match d {
             Dialog::Presets => "Presets",
             Dialog::Windows => "Windows",
-            Dialog::Settings => "Geräte",
-            Dialog::Design => "Design",
+            Dialog::Settings => "Einstellungen",
             Dialog::Apps => "Programme",
             Dialog::Log => "Protokoll",
             Dialog::Selftest => "Selbsttest",
             Dialog::Soundboard => "Soundboard",
             Dialog::Help => "Erste Schritte",
             Dialog::Fx(_) => "Effekte",
-            Dialog::Markup => "Markieren",
         }
     }
 
@@ -1772,7 +1755,8 @@ impl App {
                 "presets" => Some(Dialog::Presets),
                 "windows" => Some(Dialog::Windows),
                 "settings" => Some(Dialog::Settings),
-                "design" => Some(Dialog::Design),
+                // The appearance page of the settings.
+                "design" => Some(Dialog::Settings),
                 "apps" => Some(Dialog::Apps),
                 "fx" => Some(Dialog::Fx(0)),
                 "log" => Some(Dialog::Log),
@@ -1821,7 +1805,6 @@ impl App {
             },
             visible,
             win_id: None,
-            markup: None,
             dir,
             autostart: shell::autostart_enabled(),
             mic_device: None,
@@ -1834,13 +1817,19 @@ impl App {
             lcd_input: None,
             part_input: None,
             design_tab: 0,
-            devices_tab: 0,
+            reset_armed: false,
+            devices_tab: if std::env::var("FADERUST_DIALOG").as_deref() == Ok("design") {
+                3
+            } else {
+                0
+            },
+            all_designs: false,
             profile_name: String::new(),
             sample: (
                 Out::sample("Lautsprecher", "Kopfhörer (EarFun)", -6.0, -20.0),
                 Strip::sample(
-                    "Mikrofon",
-                    "mic",
+                    "Netzwerk",
+                    faderust_core::net::ID,
                     false,
                     vec![true, true, false, false],
                     -8.0,
@@ -2006,7 +1995,7 @@ impl App {
 
     /// Takes the engine's latest snapshot into the strips and outputs.
     fn apply(&mut self, snap: &UiState, dt: f32) {
-        let smooth = self.prefs.glide_smooth();
+        let smooth = GLIDE_SMOOTH;
         let now = Instant::now();
         let secs = hide_secs(self.hide_after);
         let closed_only = hide_closed(self.hide_after);
@@ -2808,16 +2797,6 @@ impl App {
             }
             Message::Id(Some(id)) => return window::screenshot(id).map(Message::Shot),
             Message::Id(None) => {}
-            Message::MarkupShot(shot) => {
-                self.markup = Some(markup::Markup::new(
-                    &shot.rgba,
-                    shot.size.width,
-                    shot.size.height,
-                    shot.scale_factor,
-                    faderust_core::update::own_version().to_string(),
-                ));
-                return self.open(Some(Dialog::Markup));
-            }
             Message::Shot(shot) => {
                 if let Some(path) = self.shot.take() {
                     save_png(&path, &shot);
@@ -3249,42 +3228,46 @@ impl App {
             Edit::ZeroMark(on) => self.set_look(|p| p.zero_mark = on),
             Edit::ReadoutDisplay(on) => self.set_look(|p| p.readout_display = on),
             Edit::MatrixMeters(on) => self.set_look(|p| p.matrix_meters_off = !on),
-            Edit::CapSquare(on) => self.set_look(|p| p.cap_square = on),
+            Edit::CapShape(n) => self.set_look(|p| {
+                p.cap_square = n == 1;
+                p.grip_cap = n == 2;
+            }),
             Edit::Scale(on) => self.set_look(|p| p.scale_off = !on),
             Edit::Glow(on) => self.set_look(|p| p.glow_off = !on),
             Edit::OneColor(on) => self.set_look(|p| p.one_color = on),
             Edit::AccentCap(on) => self.set_look(|p| p.accent_cap = on),
             Edit::CapValue(on) => self.set_look(|p| p.cap_value_off = !on),
             Edit::ThinTrack(on) => self.set_look(|p| p.thin_track = on),
-            Edit::GripCap(on) => self.set_look(|p| p.grip_cap = on),
             Edit::MeterLine(on) => self.set_look(|p| p.meter_line = on),
             Edit::StripColors(on) => self.set_look(|p| p.strip_colors = on),
             Edit::StripHead(on) => self.set_look(|p| p.strip_head = on),
             Edit::StripHistory(on) => self.set_look(|p| p.strip_history = on),
             Edit::Knobs(on) => self.set_look(|p| p.knobs = on),
-            Edit::DesignTab(t) => self.design_tab = t,
-            Edit::DevicesTab(t) => self.devices_tab = t,
-            Edit::SortStrips(on) => self.set_look(|p| p.sort_strips = on),
-            Edit::MoveStrip(i, dir) => {
-                let programs = self.strips.get(i).is_some_and(|s| s.program);
-                let mut group = self.ordered(programs);
-                if let Some(at) = group.iter().position(|&x| x == i) {
-                    let to = at as i32 + i32::from(dir);
-                    if to >= 0 && (to as usize) < group.len() {
-                        group.swap(at, to as usize);
-                        let mut order: Vec<String> = group
-                            .iter()
-                            .map(|&k| self.strips[k].device.clone())
-                            .collect();
-                        for d in &self.prefs.strip_order {
-                            if !order.contains(d) {
-                                order.push(d.clone());
-                            }
-                        }
-                        self.set_look(|p| p.strip_order = order);
-                    }
-                }
+            Edit::DesignTab(t) => {
+                self.design_tab = t;
+                self.reset_armed = false;
             }
+            Edit::Style(n) => {
+                self.part_input = None;
+                self.picker = None;
+                self.set_look(|p| p.apply_style(n));
+            }
+            Edit::ResetAsk(on) => self.reset_armed = on,
+            Edit::ResetDesign => {
+                self.reset_armed = false;
+                self.accent_input = None;
+                self.signal_input = None;
+                self.lcd_input = None;
+                self.part_input = None;
+                self.picker = None;
+                self.set_look(shell::Prefs::reset_design);
+            }
+            Edit::DevicesTab(t) => {
+                self.devices_tab = t;
+                self.design_tab = 0;
+                self.reset_armed = false;
+            }
+            Edit::AllDesigns(on) => self.all_designs = on,
             Edit::MeterLook(v) => self.set_look(|p| p.meter_look = v),
             Edit::MeterForm(v) => self.set_look(|p| {
                 p.meter_segments = v == 1;
@@ -3296,7 +3279,6 @@ impl App {
                 p.meter_line = v == 4;
             }),
             Edit::Density(v) => self.set_look(|p| p.density = Some(v)),
-            Edit::GlideSpeed(v) => self.set_look(|p| p.glide = Some(v)),
             Edit::ProfileName(t) => self.profile_name = t,
             Edit::ProfileSave => {
                 let name = self.profile_name.trim().to_string();
@@ -3328,7 +3310,6 @@ impl App {
             Edit::HideReadout(on) => self.set_look(|p| p.hide_readout = on),
             Edit::ButtonRow(on) => self.set_look(|p| p.button_row = on),
             Edit::SlimStrips(on) => self.set_look(|p| p.slim_strips = on),
-            Edit::SlimScroll(on) => self.set_look(|p| p.slim_scroll = on),
             Edit::Relief(on) => self.set_look(|p| p.relief = on),
             Edit::Osd(on) => self.set_look(|p| p.osd_off = !on),
             Edit::TestChannel(on) => {
@@ -3467,48 +3448,6 @@ impl App {
                     },
                     |r| Message::Loaded(Loaded::Done(Then::Nothing, r)),
                 ));
-            }
-            Edit::MarkupStart => match self.win_id {
-                Some(id) => self
-                    .jobs
-                    .push(window::screenshot(id).map(Message::MarkupShot)),
-                None => self.say("error", "Kein Fenster zum Fotografieren".into()),
-            },
-            Edit::MarkupAdd([x0, y0, x1, y1]) => {
-                if let Some(mk) = &mut self.markup {
-                    mk.marks.push(markup::Mark {
-                        x0,
-                        y0,
-                        x1,
-                        y1,
-                        note: String::new(),
-                    });
-                }
-            }
-            Edit::MarkupNote(i, t) => {
-                if let Some(mark) = self.markup.as_mut().and_then(|mk| mk.marks.get_mut(i)) {
-                    mark.note = t;
-                }
-            }
-            Edit::MarkupDelete(i) => {
-                if let Some(mk) = &mut self.markup {
-                    if i < mk.marks.len() {
-                        mk.marks.remove(i);
-                    }
-                }
-            }
-            Edit::MarkupClear => {
-                if let Some(mk) = &mut self.markup {
-                    mk.marks.clear();
-                }
-            }
-            Edit::MarkupCopy => {
-                if let Some(mk) = &self.markup {
-                    match clip::set_image_and_text(mk.w, mk.h, &mk.annotated(), &mk.list()) {
-                        Ok(()) => self.say("info", "Bild mit Markierungen kopiert".into()),
-                        Err(e) => self.say("error", e),
-                    }
-                }
             }
             Edit::ImportPreset => {
                 let core = self.core.clone();
@@ -3902,8 +3841,7 @@ impl App {
                     let mut navs = row![
                         nav(icons::Glyph::Bookmark, "Presets", Dialog::Presets),
                         nav(icons::Glyph::Speaker, "Windows", Dialog::Windows),
-                        nav(icons::Glyph::Sliders, "Geräte", Dialog::Settings),
-                        nav(icons::Glyph::Disc, "Design", Dialog::Design),
+                        nav(icons::Glyph::Sliders, "Einstellungen", Dialog::Settings),
                     ]
                     .spacing(6);
                     if self.prefs.soundboard {
@@ -4086,8 +4024,11 @@ impl App {
             text(text_.to_uppercase())
                 .size(12)
                 .color(text_color())
-                .font(BOLD),
+                .font(BOLD)
+                // A long name is cut off, not drawn over the close button.
+                .wrapping(iced::widget::text::Wrapping::None),
         )
+        .clip(true)
         .width(Length::Fill)
         .padding([3, 4])
         .align_x(Horizontal::Center)
@@ -4146,6 +4087,7 @@ impl App {
         muted: bool,
         remote: bool,
         narrow: bool,
+        live: bool,
     ) -> Element<'static, Message> {
         let value = (!self.is_mini() && !self.prefs.hide_readout)
             .then(|| self.readout(db, muted, remote && narrow));
@@ -4166,7 +4108,7 @@ impl App {
                     .width(38)
                     .height(30)
                     .padding(0)
-                    .on_press(Message::NetPlayPause)
+                    .on_press_maybe(live.then_some(Message::NetPlayPause))
                     .style(key(Look::Secondary)),
                 "Pause / Weiter",
             )
@@ -4516,9 +4458,9 @@ impl App {
             foot
         };
         // The network input's strip also pauses and resumes the sender.
-        let remote = i != SAMPLE
-            && faderust_core::net::is_input(&s.device)
-            && !self.prefs.net_paired.is_empty();
+        // The preview shows the key too, so its look can be judged there.
+        let remote = faderust_core::net::is_input(&s.device)
+            && (i == SAMPLE || !self.prefs.net_paired.is_empty());
         // Mute, effects and echo in one row when the block is on.
         let bottom: Element<'_, Message> = if self.prefs.button_row && !self.is_mini() {
             let cell = |glyph: icons::Glyph,
@@ -4586,26 +4528,12 @@ impl App {
         } else {
             self.prefs.device_edge_off
         };
-        let sorter: Element<'_, Message> = if self.prefs.sort_strips && !self.is_mini() {
-            let arrow = |label: &'static str, dir: i8| {
-                button(text(label).size(12).color(text_color()).center())
-                    .width(34)
-                    .height(22)
-                    .padding(0)
-                    .on_press(Message::Edit(Edit::MoveStrip(i, dir)))
-                    .style(key(Look::Secondary))
-            };
-            row![arrow("◀", -1), arrow("▶", 1)].spacing(6).into()
-        } else {
-            space().height(0).into()
-        };
         let card = self.card_tint(
             column![
-                sorter,
                 self.strip_name(s, i),
                 top,
                 fader,
-                self.value_line(s.db, s.muted, remote, narrow),
+                self.value_line(s.db, s.muted, remote, narrow, i != SAMPLE),
                 bottom,
             ]
             .spacing(8)
@@ -4716,7 +4644,7 @@ impl App {
                 },
                 tag,
                 fader,
-                self.value_line(m.db, m.muted, false, self.slim()),
+                self.value_line(m.db, m.muted, false, self.slim(), false),
                 if self.prefs.button_row && !self.is_mini() {
                     // Same height as the one-row keys of the strips.
                     Element::from(
@@ -4782,10 +4710,9 @@ impl App {
         cards: Vec<Element<'a, Message>>,
         fill: bool,
         gap: f32,
-        slim_bar: bool,
     ) -> Element<'a, Message> {
-        let pad = if slim_bar { 4.0 } else { 10.0 };
-        let bar = if slim_bar { 4.0 } else { 8.0 };
+        let pad = 10.0;
+        let bar = 8.0;
         let strips = row(cards).spacing(gap).height(Length::Fill);
         let strips: Element<'a, Message> = if fill {
             // The last group takes the rest of the window and scrolls sideways,
@@ -4797,7 +4724,7 @@ impl App {
                 iced::widget::scrollable::Scrollbar::new()
                     .width(bar)
                     .scroller_width(bar)
-                    .margin(if slim_bar { 0 } else { 2 }),
+                    .margin(2),
             ))
             .style(style::scroll_style)
             .width(Length::Fill)
@@ -4870,7 +4797,6 @@ impl App {
                 .collect(),
             false,
             self.prefs.gap(),
-            self.prefs.slim_scroll,
         );
         let devices = Self::section(
             Self::heading("GERÄTE", None, self.tight()),
@@ -4880,7 +4806,6 @@ impl App {
                 .collect(),
             false,
             self.prefs.gap(),
-            self.prefs.slim_scroll,
         );
         let silent = self.strips.iter().filter(|s| s.program && s.hidden).count();
         // "+ Programm" opens the programs window; silent programs that left
@@ -4917,7 +4842,6 @@ impl App {
                 .collect(),
             true,
             self.prefs.gap(),
-            self.prefs.slim_scroll,
         );
         row![outputs, Self::divider(), devices, Self::divider(), programs]
             .spacing(2)

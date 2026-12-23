@@ -110,7 +110,6 @@ pub struct DesignSnap {
     pub button_look: String,
     pub meter_look: u8,
     pub density: Option<u8>,
-    pub glide: Option<u8>,
     pub cap_square: bool,
     pub scale_off: bool,
     pub zero_mark: bool,
@@ -134,7 +133,6 @@ pub struct DesignSnap {
     pub hide_readout: bool,
     pub button_row: bool,
     pub slim_strips: bool,
-    pub slim_scroll: bool,
 }
 
 impl Prefs {
@@ -149,7 +147,6 @@ impl Prefs {
             button_look: self.button_look.clone(),
             meter_look: self.meter_look,
             density: self.density,
-            glide: self.glide,
             cap_square: self.cap_square,
             scale_off: self.scale_off,
             zero_mark: self.zero_mark,
@@ -173,9 +170,67 @@ impl Prefs {
             hide_readout: self.hide_readout,
             button_row: self.button_row,
             slim_strips: self.slim_strips,
-            slim_scroll: self.slim_scroll,
         };
         serde_json::to_string(&d).unwrap_or_default()
+    }
+
+    /// The design as on the first start; profiles and settings stay.
+    pub fn reset_design(&mut self) {
+        let first = Prefs::default().design_json();
+        self.set_design(&first);
+        self.output_edge_off = false;
+        self.device_edge_off = false;
+        self.program_edge_off = false;
+    }
+
+    /// A ready-made set of the switches: 0 plain, 1 studio, 2 compact.
+    /// The design and every colour stay.
+    pub fn apply_style(&mut self, n: u8) {
+        let keep = (
+            self.mode.clone(),
+            self.accent.clone(),
+            self.signal.clone(),
+            self.lcd_color.clone(),
+            self.part_colors.clone(),
+        );
+        let first = Prefs::default().design_json();
+        self.set_design(&first);
+        (
+            self.mode,
+            self.accent,
+            self.signal,
+            self.lcd_color,
+            self.part_colors,
+        ) = keep;
+        match n {
+            0 => {
+                self.button_look = "flat".into();
+                self.scale_off = true;
+                self.glow_off = true;
+                self.thin_track = true;
+                self.one_color = true;
+                self.peak_off = true;
+                self.hide_readout = true;
+                self.button_row = true;
+            }
+            1 => {
+                self.button_look = "hardware".into();
+                self.zero_mark = true;
+                self.meter_segments = true;
+                self.relief = true;
+                self.readout_display = true;
+                self.strip_head = true;
+                self.strip_history = true;
+                self.knobs = true;
+                self.echo_button = true;
+            }
+            _ => {
+                self.slim_strips = true;
+                self.button_row = true;
+                self.hide_readout = true;
+                self.density = Some(0);
+            }
+        }
     }
 
     /// Takes a profile's design; false when it cannot be read.
@@ -191,7 +246,6 @@ impl Prefs {
         self.button_look = d.button_look;
         self.meter_look = d.meter_look;
         self.density = d.density;
-        self.glide = d.glide;
         self.cap_square = d.cap_square;
         self.scale_off = d.scale_off;
         self.zero_mark = d.zero_mark;
@@ -215,17 +269,7 @@ impl Prefs {
         self.hide_readout = d.hide_readout;
         self.button_row = d.button_row;
         self.slim_strips = d.slim_strips;
-        self.slim_scroll = d.slim_scroll;
         true
-    }
-
-    /// Seconds the fader glide takes to settle (0 is off).
-    pub fn glide_smooth(&self) -> f32 {
-        match self.glide.unwrap_or(1) {
-            0 => 0.0,
-            2 => 0.22,
-            _ => 0.08,
-        }
     }
 
     /// Space between the strips.
@@ -330,13 +374,10 @@ pub struct Prefs {
     /// Order of devices and programs on the desk (input device ids).
     pub strip_order: Vec<String>,
     /// Arrows on the strips to move them.
-    pub sort_strips: bool,
     /// Meter shape: 0 bar/segments, 1 dots, 2 blocks.
     pub meter_look: u8,
     /// Spacing of the desk: 0 compact, 1 normal (default), 2 airy.
     pub density: Option<u8>,
-    /// Speed of the fader glide: 0 off, 1 normal (default), 2 slow.
-    pub glide: Option<u8>,
     /// Saved design profiles: name and the design as JSON.
     pub profiles: std::collections::BTreeMap<String, String>,
     /// Look of the keys: empty (standard), flat, glow, pill, neon, hardware, tile.
@@ -350,7 +391,6 @@ pub struct Prefs {
     /// Desk: outputs and devices as narrow as the programs.
     pub slim_strips: bool,
     /// Desk: a thin scroll bar for the programs.
-    pub slim_scroll: bool,
     /// Own colours per element (keys of `style::Part`), "#rrggbb".
     pub part_colors: std::collections::BTreeMap<String, String>,
     /// Colour of the value display as "#rrggbb"; empty is the signal colour.
@@ -483,6 +523,29 @@ pub mod tray {
                 }
             }
             out
+        }
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::Prefs;
+
+    #[test]
+    fn a_style_keeps_the_colors_and_is_recognised() {
+        let mut p = Prefs {
+            mode: "neon".into(),
+            accent: "#123456".into(),
+            ..Prefs::default()
+        };
+        for n in 0..3 {
+            p.apply_style(n);
+            assert_eq!((p.mode.as_str(), p.accent.as_str()), ("neon", "#123456"));
+            for other in 0..3 {
+                let mut q = p.clone();
+                q.apply_style(other);
+                assert_eq!(q.design_json() == p.design_json(), other == n);
+            }
         }
     }
 }

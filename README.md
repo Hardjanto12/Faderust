@@ -57,7 +57,6 @@
 - **Echo and soundboard.** Echo as an effect per input (slapback, room, hall) and a soundboard that plays WAV and MP3 files on its own strip.
 - **Design to taste.** Many looks (dark, light, Carbon, Midnight, Sunset, Terminal green, Paper and more), fader cap styles, meter shapes, density and your own accent and signal colors. The preview in the Design window shows every change at once, and a profile saves the whole look under a name.
 - **Messages as cards.** Notices appear at the top right as small cards that fade out by themselves.
-- **Design markup for feedback.** Under "Devices → Advanced" you mark areas in a screenshot of the window, add notes and copy picture and list to the clipboard to send with a wish.
 
 ## Views
 
