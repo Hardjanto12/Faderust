@@ -1,0 +1,30 @@
+{
+  "name": "Meeting / Focus",
+  "gains": [
+    [
+      { "db": 0.0, "muted": true },
+      { "db": 0.0, "muted": true },
+      { "db": 0.0, "muted": false }
+    ],
+    [
+      { "db": -12.0, "muted": false },
+      { "db": 0.0, "muted": true },
+      { "db": 0.0, "muted": true }
+    ],
+    [
+      { "db": -18.0, "muted": false },
+      { "db": 0.0, "muted": true },
+      { "db": 0.0, "muted": true }
+    ],
+    [
+      { "db": 0.0, "muted": false },
+      { "db": 0.0, "muted": true },
+      { "db": 0.0, "muted": true }
+    ],
+    [
+      { "db": 0.0, "muted": true },
+      { "db": 0.0, "muted": true },
+      { "db": 0.0, "muted": true }
+    ]
+  ]
+}

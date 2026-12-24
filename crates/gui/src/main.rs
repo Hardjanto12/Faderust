@@ -2704,11 +2704,21 @@ impl App {
                         let label = m.label.clone();
                         let dir = self.config().record_dir;
                         let fmt = self.record_format;
-                        match files::record_save_path(&label, &dir, fmt.extension(), fmt.label()) {
-                            Ok(Some(path)) => self.send(Command::StartRecording(o, path, fmt)),
-                            Ok(None) => {}
-                            Err(err) => self.say("error", err),
-                        }
+                        let core = self.core.clone();
+                        self.jobs.push(blocking(
+                            move || -> Result<(), String> {
+                                if let Some(path) = files::record_save_path(
+                                    &label,
+                                    &dir,
+                                    fmt.extension(),
+                                    fmt.label(),
+                                )? {
+                                    faderust_core::send(&core, Command::StartRecording(o, path, fmt))?;
+                                }
+                                Ok(())
+                            },
+                            |r| Message::Loaded(Loaded::Done(Then::Nothing, r)),
+                        ));
                     }
                 }
             }
@@ -2720,13 +2730,24 @@ impl App {
                         let label = s.label.clone();
                         let dir = self.config().record_dir;
                         let fmt = self.record_format;
-                        match files::record_save_path(&label, &dir, fmt.extension(), fmt.label()) {
-                            Ok(Some(path)) => {
-                                self.send(Command::StartInputRecording(i, path, fmt))
-                            }
-                            Ok(None) => {}
-                            Err(err) => self.say("error", err),
-                        }
+                        let core = self.core.clone();
+                        self.jobs.push(blocking(
+                            move || -> Result<(), String> {
+                                if let Some(path) = files::record_save_path(
+                                    &label,
+                                    &dir,
+                                    fmt.extension(),
+                                    fmt.label(),
+                                )? {
+                                    faderust_core::send(
+                                        &core,
+                                        Command::StartInputRecording(i, path, fmt),
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                            |r| Message::Loaded(Loaded::Done(Then::Nothing, r)),
+                        ));
                     }
                 }
             }
@@ -2736,13 +2757,19 @@ impl App {
                 } else {
                     let dir = self.config().record_dir;
                     let fmt = self.record_format;
-                    match files::record_folder_path(&dir) {
-                        Ok(Some(folder)) => {
-                            self.send(Command::StartMultitrackRecording(folder, fmt))
-                        }
-                        Ok(None) => {}
-                        Err(err) => self.say("error", err),
-                    }
+                    let core = self.core.clone();
+                    self.jobs.push(blocking(
+                        move || -> Result<(), String> {
+                            if let Some(folder) = files::record_folder_path(&dir)? {
+                                faderust_core::send(
+                                    &core,
+                                    Command::StartMultitrackRecording(folder, fmt),
+                                )?;
+                            }
+                            Ok(())
+                        },
+                        |r| Message::Loaded(Loaded::Done(Then::Nothing, r)),
+                    ));
                 }
             }
             Message::RecordFormat(fmt) => {
@@ -5797,7 +5824,7 @@ impl App {
                         .size(12)
                         .font(BOLD)
                         .color(text_color()),
-                    text(if s.program { "Programm" } else { "Gerät" })
+                    text(if s.program { "Program" } else { "Device" })
                         .size(11)
                         .color(muted_color()),
                 ]

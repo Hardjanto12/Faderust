@@ -469,7 +469,7 @@ fn fx(app: &App, i: usize) -> Element<'_, Message> {
                 .on_toggle(move |v| edit(Edit::Denoise(i, v))),
             hint("Filtert Tastatur, Lüfter und Rauschen aus der Stimme."),
             row![
-                container(text("Stärke").size(13).color(text_color())).width(150),
+                container(text("Strength").size(13).color(text_color())).width(150),
                 segmented(
                     [("Leicht", 0.4_f32), ("Mittel", 0.7), ("Stark", 1.0)]
                         .into_iter()
@@ -972,7 +972,7 @@ fn duck(app: &App, i: usize) -> Element<'static, Message> {
     };
     let mut body = column![
         row![
-            container(text("Auslöser").size(13).color(text_color())).width(150),
+            container(text("Trigger").size(13).color(text_color())).width(150),
             pick_list(choices, Some(current), move |c| edit(Edit::DuckTrigger(
                 i,
                 c.id.parse().ok()
@@ -1059,7 +1059,7 @@ fn apps(app: &App) -> Element<'_, Message> {
             if !data.devices.iter().any(|d| d.cable) {
                 list = list.push(
                     container(
-                        text("Noch kein Faderust Kabel. Mit „+ Eingang“ nimmt Faderust ein Programm direkt auf. Damit es dann nicht zusätzlich über die Boxen läuft, braucht es ein Gerät, das du nicht hörst: das Faderust Kabel (Einrichtung unter Geräte).")
+                        text("No Faderust Cable yet. With \"+ Input\" Faderust captures a program directly. To keep it from also playing through your speakers, it needs a silent device: the Faderust Cable (set it up under Devices).")
                             .size(13)
                             .color(text_color()),
                     )

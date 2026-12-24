@@ -4,6 +4,13 @@ All notable changes on this fork are recorded here (append-only).
 
 ## [Unreleased] — branch `feat/dsp-and-recorder`
 
+### Fixed (Remaining Untranslated German GUI Labels)
+- **`crates/gui/src/main.rs`**: Replaced raw Matrix labels `"Programm"`/`"Gerät"` with `"Program"`/`"Device"`.
+- **`crates/gui/src/dialogs.rs`**: Replaced raw German labels `"Stärke"` → `"Strength"`, `"Auslöser"` → `"Trigger"`, and the Faderust Cable notice text with English.
+
+### Fixed (Recording File Dialog Blocking UI)
+- **`crates/gui/src/main.rs`**: Moved `files::record_save_path` (`ToggleRecord`, `ToggleInputRecord`) and `files::record_folder_path` (`ToggleMultitrack`) off the UI thread into `self.jobs.push(blocking(...))` matching `ExportPreset`/`ImportPreset`/`AddSounds`, preventing frozen UI redraws and Windows Save dialog dark-mode repaint glitches.
+
 ### Added (OpenCode TUI & Cream Themes)
 - **`DESIGN.md`**: Added `opencode.ai` design system reference via `npx getdesign@latest add opencode.ai`.
 - **`design/`**: Added Figcraft mockups (`faderust-options.figcraft`, `faderust-opencode-options.figcraft`) and exported PNG previews (Options A through E).
