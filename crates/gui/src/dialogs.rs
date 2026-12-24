@@ -1846,6 +1846,8 @@ fn appearance(app: &App) -> Element<'_, Message> {
         ("terminal", "Terminal-Grün"),
         ("neon", "Neon-Pult"),
         ("paper", "Papier"),
+        ("opencode", "OpenCode TUI"),
+        ("opencode-light", "OpenCode Cream"),
     ];
     // The basic three, unless all are asked for or another one is in use.
     let basic = designs[..3].iter().any(|(k, _)| *k == mode_now);
@@ -2513,32 +2515,35 @@ fn settings(app: &App) -> Element<'_, Message> {
             .position(|x| !program(&x.device))
             .map(|p| p + i + 1);
         inputs = inputs.push(
-            row![
-                text_input("Name", &input.label)
-                    .on_input(move |t| edit(Edit::InLabel(i, t)))
-                    .width(140),
+            column![
+                row![
+                    text_input("Name", &input.label)
+                        .on_input(move |t| edit(Edit::InLabel(i, t)))
+                        .width(Length::Fill),
+                    arrow(
+                        "↑",
+                        (first_dev != Some(i)).then(|| edit(Edit::InMove(
+                            i,
+                            prev.map_or(0, |p| p as isize - i as isize)
+                        )))
+                    ),
+                    arrow(
+                        "↓",
+                        (last_dev != Some(i)).then(|| edit(Edit::InMove(
+                            i,
+                            next.map_or(0, |n| n as isize - i as isize)
+                        )))
+                    ),
+                    btn("✕", edit(Edit::InRemove(i)), false),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
                 pick_list(choices, Some(current), move |c| edit(Edit::InDevice(
                     i, c.id
                 )))
                 .width(Length::Fill),
-                arrow(
-                    "↑",
-                    (first_dev != Some(i)).then(|| edit(Edit::InMove(
-                        i,
-                        prev.map_or(0, |p| p as isize - i as isize)
-                    )))
-                ),
-                arrow(
-                    "↓",
-                    (last_dev != Some(i)).then(|| edit(Edit::InMove(
-                        i,
-                        next.map_or(0, |n| n as isize - i as isize)
-                    )))
-                ),
-                btn("✕", edit(Edit::InRemove(i)), false),
             ]
-            .spacing(8)
-            .align_y(Vertical::Center),
+            .spacing(6),
         );
     }
     let mut outputs = column![].spacing(8);
@@ -2555,17 +2560,17 @@ fn settings(app: &App) -> Element<'_, Message> {
                 row![
                     text_input("Name", &output.label)
                         .on_input(move |t| edit(Edit::OutLabel(o, t)))
-                        .width(120),
-                    pick_list(choices, Some(current), move |c| edit(Edit::OutDevice(
-                        o, c.id
-                    )))
-                    .width(Length::Fill),
+                        .width(Length::Fill),
                     arrow("←", (o > 0).then(|| edit(Edit::OutMove(o, -1)))),
                     arrow("→", (o + 1 < n_out).then(|| edit(Edit::OutMove(o, 1)))),
                     btn("✕", edit(Edit::OutRemove(o)), false),
                 ]
                 .spacing(8)
                 .align_y(Vertical::Center),
+                pick_list(choices, Some(current), move |c| edit(Edit::OutDevice(
+                    o, c.id
+                )))
+                .width(Length::Fill),
                 row![
                     text("Buffer (ms)").size(12).color(muted_color()),
                     text_input("ms", &output.buffer_ms.to_string())
@@ -2583,7 +2588,7 @@ fn settings(app: &App) -> Element<'_, Message> {
                                 .map_or(30, |(s, _)| *s)
                         ))
                     )
-                    .width(190),
+                    .width(Length::Fill),
                 ]
                 .spacing(8)
                 .align_y(Vertical::Center),
@@ -2822,7 +2827,7 @@ fn settings(app: &App) -> Element<'_, Message> {
                 }),
             )
         })
-        .width(170);
+        .width(if app.dialog_w < 820.0 { 136 } else { 164 });
     let content: Element<'_, Message> = match tab {
         1 => row![
             cards(

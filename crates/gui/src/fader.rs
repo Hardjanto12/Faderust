@@ -344,17 +344,22 @@ impl Fader<'_> {
             }
         }
 
+        let oc = is_opencode();
         // Slot with a recessed look and the accent bar up to the cap.
+        let slot_r = if oc { 0.0 } else { slot_w / 2.0 };
         let slot = Path::rounded_rectangle(
             Point::new(sx, top),
             Size::new(slot_w, h),
-            (slot_w / 2.0).into(),
+            slot_r.into(),
         );
-        f.fill(&slot, Fill::from(Color::from_rgb8(5, 5, 5)));
+        f.fill(
+            &slot,
+            Fill::from(if oc { well() } else { Color::from_rgb8(5, 5, 5) }),
+        );
         f.stroke(
             &slot,
             Stroke::default()
-                .with_color(rgb(44, 47, 51))
+                .with_color(if oc { border() } else { rgb(44, 47, 51) })
                 .with_width(1.0),
         );
         if self.parts.zero_mark {
@@ -368,7 +373,10 @@ impl Fader<'_> {
         let fill_h = (total - PAD - 3.0 - cap_y).max(0.0);
         if fill_h > 0.0 {
             let (core, glow) = if self.muted {
-                (rgb(85, 90, 97), None)
+                (rgb(100, 98, 98), None)
+            } else if oc && self.tint.is_none() {
+                let dark = text_color().r > 0.5;
+                (if dark { rgb(0, 122, 255) } else { text_color() }, None)
             } else {
                 (acc, self.parts.glow.then_some(acc))
             };
@@ -384,14 +392,37 @@ impl Fader<'_> {
                     );
                 }
             }
+            let bar_r = if oc { 0.0 } else { 2.0 };
             f.fill(
                 &Path::rounded_rectangle(
                     Point::new(bar_x, cap_y),
                     Size::new(bar_w, fill_h),
-                    2.0.into(),
+                    bar_r.into(),
                 ),
                 Fill::from(core),
             );
+        }
+
+        if oc {
+            // Flat architectural cap: solid high-contrast rectangle, no gradient or shadow.
+            let cw = if wide { 44.0 } else { 36.0 };
+            let ch = 14.0;
+            let cx = sx + (slot_w - cw) / 2.0;
+            let cy = cap_y - ch / 2.0;
+            let cap_fill = if self.muted {
+                muted_color()
+            } else {
+                text_color()
+            };
+            let cap = Path::rounded_rectangle(Point::new(cx, cy), Size::new(cw, ch), 2.0.into());
+            f.fill(&cap, Fill::from(cap_fill));
+            f.stroke(
+                &cap,
+                Stroke::default()
+                    .with_color(well())
+                    .with_width(1.0),
+            );
+            return;
         }
 
         // Cap: graphite gradient, accent edges, index line and a value window.

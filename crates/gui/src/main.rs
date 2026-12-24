@@ -1180,6 +1180,8 @@ impl App {
             "terminal" => "terminal",
             "paper" => "paper",
             "neon" => "neon",
+            "opencode" => "opencode",
+            "opencode-light" => "opencode-light",
             _ => "dark",
         }
     }
@@ -3149,7 +3151,7 @@ impl App {
                     self.reshaped = true;
                     self.draft_edit(|c| {
                         c.inputs.push(InputEntry {
-                            label: format!("Eingang {}", c.inputs.len() + 1),
+                            label: format!("Input {}", c.inputs.len() + 1),
                             device,
                             fx: Default::default(),
                             duck: Default::default(),
@@ -3230,7 +3232,7 @@ impl App {
                     self.reshaped = true;
                     self.draft_edit(|c| {
                         c.outputs.push(faderust_core::config::OutputEntry {
-                            label: format!("Ausgang {}", c.outputs.len() + 1),
+                            label: format!("Output {}", c.outputs.len() + 1),
                             device,
                             buffer_ms: 60,
                             master: Default::default(),
@@ -3998,6 +4000,179 @@ impl App {
             .into(),
             None => brand.into(),
         };
+        if is_opencode() && !self.mini {
+            let oc_compact = width < 820.0;
+            let oc_link = |label: String, active: bool, msg: Message| -> Element<'_, Message> {
+                button(
+                    text(label)
+                        .size(if oc_compact { 11 } else { 12 })
+                        .font(if active { BOLD } else { MONO })
+                        .color(if active { text_color() } else { muted_color() }),
+                )
+                .padding([if oc_compact { 3 } else { 4 }, if oc_compact { 5 } else { 8 }])
+                .on_press(msg)
+                .style(move |_, status| {
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: hot.then(|| Background::Color(panel_2())),
+                        text_color: if active || hot {
+                            text_color()
+                        } else {
+                            muted_color()
+                        },
+                        border: Border {
+                            color: if active { border() } else { Color::TRANSPARENT },
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..button::Style::default()
+                    }
+                })
+                .into()
+            };
+            let is_desk = matches!(self.view, View::Desk);
+            let is_matrix = matches!(self.view, View::Matrix);
+            let mut bar = row![
+                text("FADERUST")
+                    .size(if oc_compact { 12 } else { 14 })
+                    .font(BOLD)
+                    .color(text_color()),
+                space().width(if oc_compact { 6 } else { 14 }),
+            ]
+            .spacing(if oc_compact { 2 } else { 4 })
+            .padding([0, if oc_compact { 8 } else { 12 }])
+            .height(42)
+            .align_y(Vertical::Center);
+            if dialog {
+                bar = bar
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Presets) {
+                            "[presets]".into()
+                        } else {
+                            "presets".into()
+                        },
+                        self.dialog == Some(Dialog::Presets),
+                        Message::Open(Some(Dialog::Presets)),
+                    ))
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Windows) {
+                            "[windows]".into()
+                        } else {
+                            "windows".into()
+                        },
+                        self.dialog == Some(Dialog::Windows),
+                        Message::Open(Some(Dialog::Windows)),
+                    ))
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Settings) {
+                            "[settings]".into()
+                        } else {
+                            "settings".into()
+                        },
+                        self.dialog == Some(Dialog::Settings),
+                        Message::Open(Some(Dialog::Settings)),
+                    ));
+            } else {
+                bar = bar
+                    .push(oc_link(
+                        if is_desk { "[desk]".into() } else { "desk".into() },
+                        is_desk,
+                        Message::SetView(View::Desk),
+                    ))
+                    .push(oc_link(
+                        if is_matrix {
+                            "[matrix]".into()
+                        } else {
+                            "matrix".into()
+                        },
+                        is_matrix,
+                        Message::SetView(View::Matrix),
+                    ))
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Presets) {
+                            "[presets]".into()
+                        } else {
+                            "presets".into()
+                        },
+                        self.dialog == Some(Dialog::Presets),
+                        Message::Open(Some(Dialog::Presets)),
+                    ))
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Windows) {
+                            "[windows]".into()
+                        } else {
+                            "windows".into()
+                        },
+                        self.dialog == Some(Dialog::Windows),
+                        Message::Open(Some(Dialog::Windows)),
+                    ))
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Settings) {
+                            "[settings]".into()
+                        } else {
+                            "settings".into()
+                        },
+                        self.dialog == Some(Dialog::Settings),
+                        Message::Open(Some(Dialog::Settings)),
+                    ));
+                if !oc_compact {
+                    bar = bar.push(oc_link("mini".into(), false, Message::ToggleMini));
+                }
+            }
+            bar = bar
+                .push(
+                    iced::widget::mouse_area(space().width(Length::Fill).height(Length::Fill))
+                        .on_press(Message::Drag)
+                        .on_double_click(if dialog {
+                            Message::DialogMax
+                        } else {
+                            Message::ToggleMax
+                        }),
+                )
+                .push(win(
+                    icons::Glyph::WinMin,
+                    false,
+                    if dialog {
+                        Message::DialogMin
+                    } else {
+                        Message::Minimize
+                    },
+                ))
+                .push(win(
+                    if (dialog && self.max_dialog) || (!dialog && self.max_main) {
+                        icons::Glyph::WinRestore
+                    } else {
+                        icons::Glyph::WinMax
+                    },
+                    false,
+                    if dialog {
+                        Message::DialogMax
+                    } else {
+                        Message::ToggleMax
+                    },
+                ))
+                .push(win(
+                    icons::Glyph::WinClose,
+                    true,
+                    if dialog {
+                        Message::Open(None)
+                    } else {
+                        Message::CloseRequested
+                    },
+                ));
+            return container(bar)
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(bg())),
+                    border: Border {
+                        color: border(),
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into();
+        }
         if self.mini && !dialog {
             let slim = container(
                 row![
@@ -4385,17 +4560,18 @@ impl App {
 
     /// The switchable building blocks of the faders.
     fn parts(&self) -> fader::Parts {
-        // Paper is drawn like ink on paper: flat square caps, thin tracks and
-        // one meter colour, unless the user has chosen otherwise.
+        // Paper and OpenCode designs stay flat: square caps, single-color
+        // meters and no glow unless explicitly overridden.
         let ink = self.prefs.mode == "paper";
+        let oc = matches!(self.prefs.mode.as_str(), "opencode" | "opencode-light");
         fader::Parts {
-            segments: self.prefs.meter_segments,
+            segments: self.prefs.meter_segments && !oc,
             peak: !self.prefs.peak_off,
-            zero_mark: self.prefs.zero_mark,
-            square_cap: self.prefs.cap_square || ink,
+            zero_mark: self.prefs.zero_mark || oc,
+            square_cap: self.prefs.cap_square || ink || oc,
             scale: !self.prefs.scale_off,
-            glow: !self.prefs.glow_off,
-            one_color: self.prefs.one_color || ink,
+            glow: !self.prefs.glow_off && !oc,
+            one_color: self.prefs.one_color || ink || oc,
             accent_cap: self.prefs.accent_cap,
             cap_value: !self.prefs.cap_value_off,
             thin_track: self.prefs.thin_track || ink,
@@ -4568,7 +4744,7 @@ impl App {
                         hairline()
                     },
                     width: 1.0,
-                    radius: 8.0.into(),
+                    radius: card_radius().into(),
                 },
                 ..container::Style::default()
             })
@@ -4576,6 +4752,47 @@ impl App {
     }
 
     fn chips(routes: &[bool], strip: Option<usize>, narrow: bool) -> Element<'static, Message> {
+        if is_opencode() {
+            let chips = row((0..routes.len()).map(|o| {
+                let on = routes[o];
+                let num = if o == SAMPLE { 1 } else { o + 1 };
+                let label = if narrow {
+                    if on {
+                        format!("[{}]", num)
+                    } else {
+                        format!(" {}", num)
+                    }
+                } else if on {
+                    format!("[x]A{}", num)
+                } else {
+                    format!("[ ]A{}", num)
+                };
+                let b = button(
+                    text(label)
+                        .size(if narrow { 10 } else { 10 })
+                        .font(if on { BOLD } else { MONO })
+                        .color(if on { signal() } else { muted_color() })
+                        .center(),
+                )
+                .padding([2, 2])
+                .style(move |_, status| {
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: hot.then(|| Background::Color(panel_2())),
+                        text_color: if on { signal() } else { muted_color() },
+                        border: Border::default(),
+                        ..button::Style::default()
+                    }
+                });
+                match strip {
+                    Some(i) => b.on_press(Message::Route(i, o)),
+                    None => b,
+                }
+                .into()
+            }))
+            .spacing(if narrow { 2 } else { 3 });
+            return container(chips).center_x(Length::Fill).into();
+        }
         let chips = row((0..routes.len()).map(|o| {
             let on = routes[o];
             let b = button(
@@ -4686,30 +4903,136 @@ impl App {
                     hint,
                 )
             };
-            let mute = button(Self::key_icon(
-                icons::Glyph::Mute,
-                if s.muted {
-                    Look::Danger
+            let mute = if is_opencode() {
+                let mute_lbl = if narrow {
+                    if s.muted { "[x]" } else { "[ ]" }
+                } else if s.muted {
+                    "[x] mute"
                 } else {
-                    Look::Secondary
-                },
-            ))
-            .width(Length::Fill)
-            .height(28)
-            .padding(0)
-            .on_press(Message::Mute(i))
-            .style(mute_style(s.muted));
-            let mut r = row![
-                dialogs::tip(mute, "Stumm"),
+                    "[ ] mute"
+                };
+                button(
+                    text(mute_lbl)
+                        .size(10)
+                        .font(if s.muted { BOLD } else { MONO })
+                        .color(if s.muted { rgb(15, 0, 0) } else { text_color() })
+                        .center(),
+                )
+                .width(Length::Fill)
+                .height(26)
+                .padding(0)
+                .on_press(Message::Mute(i))
+                .style(move |_, status| {
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: Some(Background::Color(if s.muted {
+                            amber()
+                        } else if hot {
+                            mix(panel_2(), text_color(), 0.08)
+                        } else {
+                            panel_2()
+                        })),
+                        text_color: if s.muted { rgb(15, 0, 0) } else { text_color() },
+                        border: Border {
+                            color: if s.muted { amber() } else { border() },
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..button::Style::default()
+                    }
+                })
+            } else {
+                button(Self::key_icon(
+                    icons::Glyph::Mute,
+                    if s.muted {
+                        Look::Danger
+                    } else {
+                        Look::Secondary
+                    },
+                ))
+                .width(Length::Fill)
+                .height(28)
+                .padding(0)
+                .on_press(Message::Mute(i))
+                .style(mute_style(s.muted))
+            };
+            let db_line: Element<'_, Message> = if is_opencode() {
+                let db_txt = if s.muted {
+                    "MUTED".to_string()
+                } else if s.db <= scale::OFF {
+                    "-∞ dB".to_string()
+                } else {
+                    format!("{:+.1} dB", s.db)
+                };
+                text(db_txt)
+                    .size(11)
+                    .font(BOLD)
+                    .color(if s.muted { amber() } else { text_color() })
+                    .center()
+                    .into()
+            } else {
+                space().height(0).into()
+            };
+            let fx_btn: Element<'_, Message> = if is_opencode() {
+                let fx_on = self.fx.get(i).is_some_and(|f| {
+                    f.echo
+                        || f.gate
+                        || f.eq.iter().any(|&v| v.abs() > 0.01)
+                        || f.comp
+                        || f.limiter
+                        || f.reverb
+                        || f.denoise
+                });
+                dialogs::tip(
+                    button(
+                        text(if narrow {
+                            if fx_on { "fx+" } else { "fx" }
+                        } else if fx_on {
+                            "[+] fx"
+                        } else {
+                            "[-] fx"
+                        })
+                            .size(10)
+                            .font(if fx_on { BOLD } else { MONO })
+                            .color(if fx_on { Color::WHITE } else { muted_color() })
+                            .center(),
+                    )
+                    .width(Length::Fill)
+                    .height(26)
+                    .padding(0)
+                    .on_press(Message::Open(Some(Dialog::Fx(i))))
+                    .style(move |_, status| {
+                        let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: Some(Background::Color(if fx_on {
+                                accent()
+                            } else if hot {
+                                mix(panel_2(), text_color(), 0.08)
+                            } else {
+                                panel_2()
+                            })),
+                            text_color: if fx_on { Color::WHITE } else { muted_color() },
+                            border: Border {
+                                color: if fx_on { accent() } else { border() },
+                                width: 1.0,
+                                radius: 4.0.into(),
+                            },
+                            ..button::Style::default()
+                        }
+                    }),
+                    "Effekte",
+                )
+            } else {
                 cell(
                     icons::Glyph::Sliders,
                     Message::Open(Some(Dialog::Fx(i))),
                     Look::Secondary,
-                    "Effekte"
-                ),
-            ]
-            .spacing(3)
-            .align_y(Vertical::Center);
+                    "Effekte",
+                )
+            };
+            let mut r = row![dialogs::tip(mute, "Stumm"), fx_btn]
+                .spacing(3)
+                .align_y(Vertical::Center);
             if self.prefs.echo_button {
                 let on = self.fx.get(i).is_some_and(|f| f.echo);
                 r = r.push(cell(
@@ -4723,7 +5046,14 @@ impl App {
                     },
                 ));
             }
-            r.into()
+            if is_opencode() {
+                column![db_line, r]
+                    .spacing(4)
+                    .align_x(Horizontal::Center)
+                    .into()
+            } else {
+                r.into()
+            }
         } else {
             column![Self::mute_button(s.muted, Message::Mute(i), "MUTE"), foot]
                 .spacing(8)
@@ -4853,7 +5183,94 @@ impl App {
                 tag,
                 fader,
                 self.value_line(m.db, m.muted, false, self.slim(), false),
-                if self.prefs.button_row && !self.is_mini() {
+                if is_opencode() && !self.is_mini() {
+                    Element::from(
+                        row![
+                            button(
+                                text(if m.muted { "[x]" } else { "[ ]" })
+                                    .size(11)
+                                    .font(if m.muted { BOLD } else { MONO })
+                                    .color(if m.muted { rgb(15, 0, 0) } else { text_color() })
+                                    .center(),
+                            )
+                            .width(Length::Fill)
+                            .height(26)
+                            .padding(0)
+                            .on_press(Message::MasterMute(o))
+                            .style(move |_, status| {
+                                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                                button::Style {
+                                    background: Some(Background::Color(if m.muted {
+                                        amber()
+                                    } else if hot {
+                                        mix(panel_2(), text_color(), 0.08)
+                                    } else {
+                                        panel_2()
+                                    })),
+                                    text_color: if m.muted { rgb(15, 0, 0) } else { text_color() },
+                                    border: Border {
+                                        color: if m.muted { amber() } else { border() },
+                                        width: 1.0,
+                                        radius: 4.0.into(),
+                                    },
+                                    ..button::Style::default()
+                                }
+                            }),
+                            button(
+                                text("fx")
+                                    .size(11)
+                                    .font(MONO)
+                                    .color(text_color())
+                                    .center(),
+                            )
+                            .width(34)
+                            .height(26)
+                            .padding(0)
+                            .on_press(Message::Open(Some(Dialog::OutFx(o))))
+                            .style(key(Look::Secondary)),
+                            button(
+                                text(if m.recording { "● REC" } else { "rec" })
+                                    .size(10)
+                                    .font(if m.recording { BOLD } else { MONO })
+                                    .color(if m.recording {
+                                        rgb(15, 0, 0)
+                                    } else {
+                                        muted_color()
+                                    })
+                                    .center(),
+                            )
+                            .width(44)
+                            .height(26)
+                            .padding(0)
+                            .on_press(Message::ToggleRecord(o))
+                            .style(move |_, status| {
+                                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                                button::Style {
+                                    background: Some(Background::Color(if m.recording {
+                                        danger()
+                                    } else if hot {
+                                        mix(panel_2(), text_color(), 0.08)
+                                    } else {
+                                        panel_2()
+                                    })),
+                                    text_color: if m.recording {
+                                        rgb(15, 0, 0)
+                                    } else {
+                                        muted_color()
+                                    },
+                                    border: Border {
+                                        color: if m.recording { danger() } else { border() },
+                                        width: 1.0,
+                                        radius: 4.0.into(),
+                                    },
+                                    ..button::Style::default()
+                                }
+                            }),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                    )
+                } else if self.prefs.button_row && !self.is_mini() {
                     // Same height as the one-row keys of the strips.
                     Element::from(
                         row![
@@ -5468,7 +5885,7 @@ impl App {
             border: Border {
                 color: border(),
                 width: 1.0,
-                radius: 8.0.into(),
+                radius: card_radius().into(),
             },
             ..container::Style::default()
         })
@@ -5591,12 +6008,64 @@ impl App {
             View::Matrix => self.matrix(),
         };
         let toast = self.toasts();
+        let oc_bar: Element<'_, Message> = if is_opencode() && !self.mini {
+            let rec_cfg = self.config().record_dir;
+            let rec_dir = if rec_cfg.is_empty() {
+                "[not set]".to_string()
+            } else {
+                rec_cfg
+            };
+            let fmt = self.record_format.label();
+            let show_hints = self.size_keep.map_or(true, |s| s.width >= 860.0);
+            let mut bar = row![
+                text(format!("> rec_dir: {}   format: {}", rec_dir, fmt))
+                    .size(11)
+                    .font(MONO)
+                    .color(text_color()),
+            ]
+            .padding([8, 14])
+            .align_y(Vertical::Center);
+            if show_hints {
+                bar = bar
+                    .push(space().width(Length::Fill))
+                    .push(
+                        text("desk/matrix  ·  mute  ·  record  ·  fx")
+                            .size(11)
+                            .font(MONO)
+                            .color(muted_color()),
+                    );
+            }
+            container(
+                container(bar)
+                    .width(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(panel_2())),
+                        border: Border {
+                            color: border(),
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..container::Style::default()
+                    }),
+            )
+            .padding([0, 10])
+            .width(Length::Fill)
+            .into()
+        } else {
+            space().height(0).into()
+        };
         let page = column![
             self.titlebar(false),
             container(body)
                 .padding(10)
                 .width(Length::Fill)
                 .height(Length::Fill),
+            oc_bar,
+            if is_opencode() && !self.mini {
+                Element::from(space().height(8))
+            } else {
+                space().height(0).into()
+            },
         ];
         let page = container(page)
             .width(Length::Fill)

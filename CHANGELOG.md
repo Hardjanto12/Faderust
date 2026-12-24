@@ -4,8 +4,18 @@ All notable changes on this fork are recorded here (append-only).
 
 ## [Unreleased] — branch `feat/dsp-and-recorder`
 
+### Added (OpenCode TUI & Cream Themes)
+- **`DESIGN.md`**: Added `opencode.ai` design system reference via `npx getdesign@latest add opencode.ai`.
+- **`design/`**: Added Figcraft mockups (`faderust-options.figcraft`, `faderust-opencode-options.figcraft`) and exported PNG previews (Options A through E).
+- **`crates/gui/src/style.rs`**: Added `"opencode"` (Dark TUI: `#201d1d` bg, `#262323` panel, `#302c2c` elevated, `#fdfcfc` text, `#9a9898` muted, `#0056b3` AA-safe accent, `#30d158` signal, `#ff9f0a` amber, `#ff3b30` danger) and `"opencode-light"` (Cream Manpage: `#f8f7f7` bg, `#fdfcfc` panel, `#f1eeee` elevated, `#201d1d` ink/well, `#646262` muted) themes.
+- **`crates/gui/src/main.rs`**, **`dialogs.rs`**, **`i18n.rs`**: Wired `"opencode"` and `"opencode-light"` into `App::mode()`, flat antislop fader defaults in `App::parts()` (`square_cap = true`, `glow = false`, `one_color = true`, `segments = false`, `zero_mark = true`), sharp `0px` strip/section container radii via `style::card_radius()`, the Settings Design picker (`OpenCode TUI` / `OpenCode Cream`), and `i18n::TABLE`.
+- **`crates/gui/src/fader.rs`**, **`style.rs`**: Added `is_opencode()` geometry overrides: flat `0px` recessed fader slot, solid `0px` fill bar (`#007aff` on dark, ink on light), crisp flat rectangular cap (`2px` radius, no gradient or drop shadow), and flat `4px` hairline-bordered buttons with zero shadow in `key_style()`.
+- **`crates/gui/src/main.rs`**: Added `is_opencode()` layout parity with `design/option-d-opencode-tui-dark.png`: monospaced ASCII header menu (`[desk] matrix presets windows settings mini`) on both main and dialog windows, responsive narrow-window labels (`oc_compact` header, compact routing chips `[1]`/`[x]A1`, compact strip buttons `[ ]`/`fx`, and hidden shortcut hints below `860px` width), monospaced input/output strip buttons (`[ ] mute` / `[x] mute`, `[-] fx` / `[+] fx`, `rec` / `● REC`), dB/MUTED readout above input controls, and bottom status/keybinding command bar.
+
 ### Changed (English-Only UI)
 - **`crates/engine/src/lang.rs`**: Forced English-only (`is_english()` always returns `true`, `tr()` always returns the English string); gated `pick()` under `#[cfg(test)]`.
+- **`crates/gui/src/dialogs.rs`**: Made Settings → Audio `INPUTS` and `OUTPUTS` rows responsive by stacking the full-width device dropdown cleanly beneath the name/action row so long Windows audio device names no longer wrap or clip; made the Settings sidebar width adapt below `820px` (`136px` vs `164px`).
+- **`crates/gui/src/main.rs`**, **`shell.rs`**: Replaced remaining hardcoded German strings (`Eingang N` → `Input N`, `Ausgang N` → `Output N`, tray menu `Anzeigen`/`Beenden` → `Show`/`Quit`).
 - **`crates/gui/src/i18n.rs`**: `tr()` always translates legacy German source keys via `TABLE`.
 - **`crates/gui/src/dialogs.rs`**: Translated all new Input FX, Output FX, and Recorder UI strings to English, removed the German/English language switcher row, fixed squished **OUTPUTS** device dropdowns with a two-row layout per output, and removed the unused `lang_now` warning.
 - **`crates/gui/src/main.rs`**, **`crates/gui/src/files.rs`**, **`crates/core/src/audio.rs`**, **`crates/core/src/names.rs`**: Replaced remaining German labels (`RELEASE`, `HIDE_AFTER`, `(Wiedergabe)`, `(Aufnahme)`), tooltips, file picker titles, and recording notices with English.

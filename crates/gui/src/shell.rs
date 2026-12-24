@@ -485,8 +485,8 @@ pub mod tray {
         /// `rgba` is the icon as RGBA pixels of `size` × `size`.
         pub fn new(rgba: Vec<u8>, size: u32) -> Option<Tray> {
             let menu = Menu::new();
-            let show = MenuItem::new("Anzeigen", true, None);
-            let quit = MenuItem::new("Beenden", true, None);
+            let show = MenuItem::new("Show", true, None);
+            let quit = MenuItem::new("Quit", true, None);
             menu.append_items(&[&show, &quit]).ok()?;
             let icon = TrayIconBuilder::new()
                 .with_tooltip("Faderust")

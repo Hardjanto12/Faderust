@@ -57,6 +57,15 @@ struct Palette {
 }
 
 static PALETTE: RwLock<Option<Palette>> = RwLock::new(None);
+static OPENCODE: RwLock<bool> = RwLock::new(false);
+
+pub fn is_opencode() -> bool {
+    OPENCODE.read().map(|v| *v).unwrap_or(false)
+}
+
+pub fn card_radius() -> f32 {
+    if is_opencode() { 0.0 } else { 8.0 }
+}
 
 /// Elements whose colour can be chosen on its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -164,6 +173,9 @@ pub fn set_theme(mode: &str, accent: &str, signal: &str) {
     if let Ok(mut p) = PALETTE.write() {
         *p = Some(pal);
     }
+    if let Ok(mut o) = OPENCODE.write() {
+        *o = matches!(mode, "opencode" | "opencode-light");
+    }
 }
 
 /// The colours a design tile shows.
@@ -188,7 +200,7 @@ pub fn design_colors(mode: &str, accent: &str, signal: &str) -> DesignColors {
 
 fn palette(mode: &str, accent: &str, signal: &str) -> Palette {
     let light = match mode {
-        "light" | "paper" => true,
+        "light" | "paper" | "opencode-light" => true,
         "system" => system_light(),
         // Every other design is dark, whatever Windows prefers.
         _ => false,
@@ -199,6 +211,9 @@ fn palette(mode: &str, accent: &str, signal: &str) -> Palette {
         "terminal" => Some("#39ff7a"),
         "paper" => Some("#a8381a"),
         "neon" => Some("#22d3ee"),
+        // Accent-hover (#0056b3) meets WCAG AA for white button text.
+        "opencode" => Some("#0056b3"),
+        "opencode-light" => Some("#201d1d"),
         _ => None,
     };
     let accent = match own {
@@ -306,6 +321,29 @@ fn palette(mode: &str, accent: &str, signal: &str) -> Palette {
             pal.border = rgb(74, 55, 38);
             pal.text = rgb(44, 30, 19);
             pal.muted = rgb(104, 84, 60);
+        }
+        "opencode" => {
+            pal.bg = rgb(32, 29, 29);
+            pal.panel = rgb(38, 35, 35);
+            pal.panel_2 = rgb(48, 44, 44);
+            pal.well = rgb(24, 21, 21);
+            pal.border = rgb(60, 55, 55);
+            pal.text = rgb(253, 252, 252);
+            pal.muted = rgb(154, 152, 152);
+            pal.signal = rgb(48, 209, 88);
+            pal.amber = rgb(255, 159, 10);
+            pal.danger = rgb(255, 59, 48);
+        }
+        "opencode-light" => {
+            pal.bg = rgb(248, 247, 247);
+            pal.panel = rgb(253, 252, 252);
+            pal.panel_2 = rgb(241, 238, 238);
+            pal.well = rgb(32, 29, 29);
+            pal.border = rgb(217, 212, 212);
+            pal.text = rgb(32, 29, 29);
+            pal.muted = rgb(100, 98, 98);
+            pal.amber = rgb(153, 95, 6);
+            pal.danger = rgb(215, 0, 21);
         }
         _ => {}
     }
@@ -589,6 +627,40 @@ fn restyle(look: Look, status: button::Status, mut st: button::Style) -> button:
 }
 
 fn key_style(look: Look, status: button::Status, flat: bool) -> button::Style {
+    if is_opencode() {
+        let primary = look != Look::Secondary;
+        let tone = if look == Look::Danger {
+            danger()
+        } else {
+            accent()
+        };
+        let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg_color = if primary {
+            if hot { mix(tone, text_color(), 0.14) } else { tone }
+        } else if hot {
+            mix(panel_2(), text_color(), 0.08)
+        } else {
+            panel_2()
+        };
+        let edge = if primary {
+            tone
+        } else if hot {
+            muted_color()
+        } else {
+            border()
+        };
+        return button::Style {
+            background: Some(Background::Color(bg_color)),
+            text_color: if primary { on_accent() } else { text_color() },
+            border: Border {
+                color: edge,
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: false,
+        };
+    }
     restyle(look, status, key_style_base(look, status, flat))
 }
 

@@ -101,6 +101,8 @@ const TABLE: &[(&str, &str)] = &[
     ("Terminal-Grün", "Terminal green"),
     ("Neon-Pult", "Neon desk"),
     ("Papier", "Paper"),
+    ("OpenCode TUI", "OpenCode TUI"),
+    ("OpenCode Cream", "OpenCode Cream"),
     ("Form", "Shape"),
     ("Segmente", "Segments"),
     ("Linie", "Line"),
