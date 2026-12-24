@@ -19,6 +19,8 @@ pub mod matrix;
 pub mod meter;
 pub mod net;
 pub mod node;
+pub mod output_fx;
+pub mod recorder;
 pub mod soundboard;
 
 pub use duck::{DuckSettings, InputDuck, Levels};
@@ -29,6 +31,8 @@ pub use engine::{
 pub use fx::{FxSettings, InputFx};
 pub use matrix::MixMatrix;
 pub use meter::PeakMeter;
+pub use output_fx::{EqBand, OutputFx, OutputFxChain, OutputFxSettings, EQ_BANDS};
+pub use recorder::{Recorder, RecorderError, RecorderStats};
 
 /// Crate version, exposed for the app's about screen and logs.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

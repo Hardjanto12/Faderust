@@ -16,6 +16,8 @@ use crate::lane::{lane, LaneSpec, LaneStats};
 use crate::matrix::MixMatrix;
 use crate::meter::PeakMeter;
 use crate::node::{DuckLink, InputCommand, InputNode, NodeHandle, OutputCommand, OutputNode};
+use crate::output_fx::OutputFx;
+use crate::recorder::Recorder;
 
 #[derive(Debug, Clone)]
 pub struct InputConfig {
@@ -244,6 +246,10 @@ pub struct Engine<B: AudioBackend> {
     lanes: Vec<Vec<Arc<LaneStats>>>,
     /// Effect settings per input, stable across reconnections.
     fx: Vec<Arc<InputFx>>,
+    /// Effect settings per output bus, stable across reconnections.
+    out_fx: Vec<Arc<OutputFx>>,
+    /// Optional stereo WAV recorder per output bus.
+    recorders: Vec<Recorder>,
     /// Ducking settings per input, stable across reconnections.
     duck: Vec<Arc<InputDuck>>,
     /// Last callback peak of every input, read by the ducked ones.
@@ -322,6 +328,8 @@ impl<B: AudioBackend> Engine<B> {
                 .map(|_| (0..n_out).map(|_| Arc::default()).collect())
                 .collect(),
             fx: (0..n_in).map(|_| Arc::default()).collect(),
+            out_fx: (0..n_out).map(|_| Arc::default()).collect(),
+            recorders: (0..n_out).map(|_| Recorder::new()).collect(),
             duck: (0..n_in).map(|_| Arc::default()).collect(),
             levels: Arc::new(Levels::new(n_in)),
             idle: (0..n_out).map(|_| Idle::default()).collect(),
@@ -344,6 +352,16 @@ impl<B: AudioBackend> Engine<B> {
     /// Effect settings of `input`; changes apply while it plays.
     pub fn input_fx(&self, input: usize) -> &Arc<InputFx> {
         &self.fx[input]
+    }
+
+    /// Effect settings of `output` (6-band EQ, limiter, sync delay).
+    pub fn output_fx(&self, output: usize) -> &Arc<OutputFx> {
+        &self.out_fx[output]
+    }
+
+    /// Stereo WAV recorder tap attached to `output`.
+    pub fn output_recorder(&self, output: usize) -> &Recorder {
+        &self.recorders[output]
     }
 
     /// Ducking settings of `input`; changes apply while it plays.
@@ -707,8 +725,11 @@ impl<B: AudioBackend> Engine<B> {
         }
 
         let state = &self.outputs[o];
-        let (mut node, handle) =
+        let (node, handle) =
             OutputNode::new(o, lanes, Arc::clone(&self.matrix), Arc::clone(&state.meter));
+        let mut node = node
+            .with_fx(Arc::clone(&self.out_fx[o]), format.sample_rate)
+            .with_recorder(self.recorders[o].clone());
         let (flag, on_error) = error_flag(state);
         let channels = format.channels as usize;
         let stream = match self.backend.open_output(

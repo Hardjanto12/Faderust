@@ -14,6 +14,8 @@ use crate::fx::{FxChain, InputFx};
 use crate::lane::{Lane, LaneStats};
 use crate::matrix::MixMatrix;
 use crate::meter::PeakMeter;
+use crate::output_fx::{OutputFx, OutputFxChain};
+use crate::recorder::Recorder;
 use crate::BUS_CHANNELS;
 
 /// Largest block an output node mixes at once; bigger callbacks are split.
@@ -234,13 +236,17 @@ fn to_stereo(frame: &[f32]) -> (f32, f32) {
     }
 }
 
-/// Output side: mixes every input's lane with the matrix gains.
+/// Output side: mixes every input's lane with the matrix gains, runs optional
+/// output bus DSP (6-band EQ, limiter, sync delay) and taps an optional
+/// stereo WAV recorder.
 pub struct OutputNode {
     index: usize,
     /// Indexed by input slot.
     lanes: Vec<Option<Box<Lane>>>,
     matrix: Arc<MixMatrix>,
     meter: Arc<PeakMeter>,
+    fx: Option<(Arc<OutputFx>, OutputFxChain)>,
+    recorder: Option<Recorder>,
     mix: Vec<f32>,
     queues: Queues<OutputCommand>,
 }
@@ -260,11 +266,25 @@ impl OutputNode {
                 lanes,
                 matrix,
                 meter,
+                fx: None,
+                recorder: None,
                 mix: vec![0.0; MAX_BLOCK_FRAMES * BUS_CHANNELS],
                 queues,
             },
             handle,
         )
+    }
+
+    /// Attaches output bus DSP (6-band parametric EQ, limiter, sync delay).
+    pub fn with_fx(mut self, fx: Arc<OutputFx>, sample_rate: u32) -> Self {
+        self.fx = Some((fx, OutputFxChain::new(sample_rate)));
+        self
+    }
+
+    /// Attaches a real-time-safe stereo recorder tap for this output bus.
+    pub fn with_recorder(mut self, recorder: Recorder) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     fn apply_commands(&mut self) {
@@ -296,7 +316,13 @@ impl OutputNode {
                     lane.render_add(mix, gain);
                 }
             }
+            if let Some((fx, chain)) = &mut self.fx {
+                chain.process(fx, mix);
+            }
             self.meter.update(mix);
+            if let Some(recorder) = &self.recorder {
+                recorder.push_stereo(mix);
+            }
             for (dst, src) in out
                 .chunks_exact_mut(channels)
                 .zip(mix.chunks_exact(BUS_CHANNELS))

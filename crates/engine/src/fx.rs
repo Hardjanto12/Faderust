@@ -36,6 +36,32 @@ pub struct FxSettings {
     pub echo_feedback: f32,
     /// Loudness of the echo against the dry voice, 0…1.
     pub echo_mix: f32,
+    /// Compressor enabled.
+    pub comp: bool,
+    /// Threshold above which compression starts, dBFS (-60…0).
+    pub comp_threshold_db: f32,
+    /// Compression ratio (1…20).
+    pub comp_ratio: f32,
+    /// Compressor attack time, ms (0.5…100).
+    pub comp_attack_ms: f32,
+    /// Compressor release time, ms (10…1000).
+    pub comp_release_ms: f32,
+    /// Post-compression makeup gain, dB (0…24).
+    pub comp_makeup_db: f32,
+    /// Brickwall peak limiter enabled.
+    pub limiter: bool,
+    /// Maximum peak level allowed by the limiter, dBFS (-12…0).
+    pub limiter_ceiling_db: f32,
+    /// Algorithmic stereo reverb enabled.
+    pub reverb: bool,
+    /// Reverb room size (0…1).
+    pub reverb_room: f32,
+    /// High-frequency damping of the reverb tail (0…1).
+    pub reverb_damp: f32,
+    /// Wet mix of the reverb against the dry signal (0…1).
+    pub reverb_mix: f32,
+    /// Stereo pan position (-1 = hard left, 0 = center, 1 = hard right).
+    pub pan: f32,
 }
 
 impl Default for FxSettings {
@@ -53,6 +79,19 @@ impl Default for FxSettings {
             echo_ms: 300.0,
             echo_feedback: 0.35,
             echo_mix: 0.3,
+            comp: false,
+            comp_threshold_db: -20.0,
+            comp_ratio: 4.0,
+            comp_attack_ms: 10.0,
+            comp_release_ms: 120.0,
+            comp_makeup_db: 0.0,
+            limiter: false,
+            limiter_ceiling_db: -1.0,
+            reverb: false,
+            reverb_room: 0.5,
+            reverb_damp: 0.5,
+            reverb_mix: 0.25,
+            pan: 0.0,
         }
     }
 }
@@ -81,6 +120,19 @@ impl FxSettings {
             echo_ms: clamp(self.echo_ms, d.echo_ms, ECHO_MIN_MS, ECHO_MAX_MS),
             echo_feedback: clamp(self.echo_feedback, d.echo_feedback, 0.0, 0.8),
             echo_mix: clamp(self.echo_mix, d.echo_mix, 0.0, 1.0),
+            comp: self.comp,
+            comp_threshold_db: clamp(self.comp_threshold_db, d.comp_threshold_db, -60.0, 0.0),
+            comp_ratio: clamp(self.comp_ratio, d.comp_ratio, 1.0, 20.0),
+            comp_attack_ms: clamp(self.comp_attack_ms, d.comp_attack_ms, 0.5, 100.0),
+            comp_release_ms: clamp(self.comp_release_ms, d.comp_release_ms, 10.0, 1000.0),
+            comp_makeup_db: clamp(self.comp_makeup_db, d.comp_makeup_db, 0.0, 24.0),
+            limiter: self.limiter,
+            limiter_ceiling_db: clamp(self.limiter_ceiling_db, d.limiter_ceiling_db, -12.0, 0.0),
+            reverb: self.reverb,
+            reverb_room: clamp(self.reverb_room, d.reverb_room, 0.0, 1.0),
+            reverb_damp: clamp(self.reverb_damp, d.reverb_damp, 0.0, 1.0),
+            reverb_mix: clamp(self.reverb_mix, d.reverb_mix, 0.0, 1.0),
+            pan: clamp(self.pan, d.pan, -1.0, 1.0),
         }
     }
 }
@@ -100,6 +152,19 @@ pub struct InputFx {
     echo_ms: AtomicU32,
     echo_feedback: AtomicU32,
     echo_mix: AtomicU32,
+    comp: AtomicBool,
+    comp_threshold_db: AtomicU32,
+    comp_ratio: AtomicU32,
+    comp_attack_ms: AtomicU32,
+    comp_release_ms: AtomicU32,
+    comp_makeup_db: AtomicU32,
+    limiter: AtomicBool,
+    limiter_ceiling_db: AtomicU32,
+    reverb: AtomicBool,
+    reverb_room: AtomicU32,
+    reverb_damp: AtomicU32,
+    reverb_mix: AtomicU32,
+    pan: AtomicU32,
     /// Bumped after every change so the callback knows to reload.
     version: AtomicU32,
 }
@@ -119,6 +184,19 @@ impl Default for InputFx {
             echo_ms: AtomicU32::new(0),
             echo_feedback: AtomicU32::new(0),
             echo_mix: AtomicU32::new(0),
+            comp: AtomicBool::new(false),
+            comp_threshold_db: AtomicU32::new(0),
+            comp_ratio: AtomicU32::new(0),
+            comp_attack_ms: AtomicU32::new(0),
+            comp_release_ms: AtomicU32::new(0),
+            comp_makeup_db: AtomicU32::new(0),
+            limiter: AtomicBool::new(false),
+            limiter_ceiling_db: AtomicU32::new(0),
+            reverb: AtomicBool::new(false),
+            reverb_room: AtomicU32::new(0),
+            reverb_damp: AtomicU32::new(0),
+            reverb_mix: AtomicU32::new(0),
+            pan: AtomicU32::new(0),
             version: AtomicU32::new(0),
         };
         fx.set(FxSettings::default());
@@ -146,6 +224,21 @@ impl InputFx {
         self.echo_ms.store(s.echo_ms.to_bits(), r);
         self.echo_feedback.store(s.echo_feedback.to_bits(), r);
         self.echo_mix.store(s.echo_mix.to_bits(), r);
+        self.comp.store(s.comp, r);
+        self.comp_threshold_db
+            .store(s.comp_threshold_db.to_bits(), r);
+        self.comp_ratio.store(s.comp_ratio.to_bits(), r);
+        self.comp_attack_ms.store(s.comp_attack_ms.to_bits(), r);
+        self.comp_release_ms.store(s.comp_release_ms.to_bits(), r);
+        self.comp_makeup_db.store(s.comp_makeup_db.to_bits(), r);
+        self.limiter.store(s.limiter, r);
+        self.limiter_ceiling_db
+            .store(s.limiter_ceiling_db.to_bits(), r);
+        self.reverb.store(s.reverb, r);
+        self.reverb_room.store(s.reverb_room.to_bits(), r);
+        self.reverb_damp.store(s.reverb_damp.to_bits(), r);
+        self.reverb_mix.store(s.reverb_mix.to_bits(), r);
+        self.pan.store(s.pan.to_bits(), r);
         self.version.fetch_add(1, Ordering::Release);
     }
 
@@ -165,6 +258,19 @@ impl InputFx {
             echo_ms: f(&self.echo_ms),
             echo_feedback: f(&self.echo_feedback),
             echo_mix: f(&self.echo_mix),
+            comp: self.comp.load(r),
+            comp_threshold_db: f(&self.comp_threshold_db),
+            comp_ratio: f(&self.comp_ratio),
+            comp_attack_ms: f(&self.comp_attack_ms),
+            comp_release_ms: f(&self.comp_release_ms),
+            comp_makeup_db: f(&self.comp_makeup_db),
+            limiter: self.limiter.load(r),
+            limiter_ceiling_db: f(&self.limiter_ceiling_db),
+            reverb: self.reverb.load(r),
+            reverb_room: f(&self.reverb_room),
+            reverb_damp: f(&self.reverb_damp),
+            reverb_mix: f(&self.reverb_mix),
+            pan: f(&self.pan),
         }
     }
 
@@ -175,7 +281,7 @@ impl InputFx {
 
 /// Second-order IIR filter (RBJ cookbook), transposed direct form II.
 #[derive(Debug, Clone, Copy)]
-struct Biquad {
+pub(crate) struct Biquad {
     b0: f32,
     b1: f32,
     b2: f32,
@@ -186,7 +292,7 @@ struct Biquad {
 }
 
 impl Biquad {
-    const IDENTITY: Self = Self {
+    pub(crate) const IDENTITY: Self = Self {
         b0: 1.0,
         b1: 0.0,
         b2: 0.0,
@@ -208,7 +314,7 @@ impl Biquad {
         }
     }
 
-    fn highpass(self, rate: f32, hz: f32) -> Self {
+    pub(crate) fn highpass(self, rate: f32, hz: f32) -> Self {
         let (cos, alpha) = Self::omega(rate, hz, std::f32::consts::FRAC_1_SQRT_2);
         self.with(
             [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0],
@@ -216,16 +322,20 @@ impl Biquad {
         )
     }
 
-    fn peak(self, rate: f32, hz: f32, db: f32) -> Self {
+    pub(crate) fn peak(self, rate: f32, hz: f32, db: f32) -> Self {
+        self.peak_q(rate, hz, db, 1.0)
+    }
+
+    pub(crate) fn peak_q(self, rate: f32, hz: f32, db: f32, q: f32) -> Self {
         let a = 10f32.powf(db / 40.0);
-        let (cos, alpha) = Self::omega(rate, hz, 1.0);
+        let (cos, alpha) = Self::omega(rate, hz, q.max(0.1));
         self.with(
             [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
             [1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a],
         )
     }
 
-    fn shelf(self, rate: f32, hz: f32, db: f32, high: bool) -> Self {
+    pub(crate) fn shelf(self, rate: f32, hz: f32, db: f32, high: bool) -> Self {
         let a = 10f32.powf(db / 40.0);
         let (cos, alpha) = Self::omega(rate, hz, std::f32::consts::FRAC_1_SQRT_2);
         let s = 2.0 * a.sqrt() * alpha;
@@ -259,7 +369,7 @@ impl Biquad {
     }
 
     #[inline]
-    fn run(&mut self, ch: usize, x: f32) -> f32 {
+    pub(crate) fn run(&mut self, ch: usize, x: f32) -> f32 {
         let z = &mut self.z[ch];
         let y = self.b0 * x + z[0];
         z[0] = self.b1 * x - self.a1 * y + z[1];
@@ -483,6 +593,286 @@ impl Echo {
     }
 }
 
+/// Feed-forward stereo-linked compressor with attack, release and makeup gain.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Compressor {
+    envelope: f32,
+    threshold_db: f32,
+    ratio: f32,
+    attack: f32,
+    release: f32,
+    makeup: f32,
+}
+
+impl Compressor {
+    pub(crate) fn new(rate: f32) -> Self {
+        Self {
+            envelope: 0.0,
+            threshold_db: -20.0,
+            ratio: 4.0,
+            attack: coeff_ms(rate, 10.0),
+            release: coeff_ms(rate, 120.0),
+            makeup: 1.0,
+        }
+    }
+
+    pub(crate) fn set(
+        &mut self,
+        rate: f32,
+        threshold_db: f32,
+        ratio: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        makeup_db: f32,
+    ) {
+        self.threshold_db = threshold_db;
+        self.ratio = ratio.max(1.0);
+        self.attack = coeff_ms(rate, attack_ms);
+        self.release = coeff_ms(rate, release_ms);
+        self.makeup = linear(makeup_db);
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.envelope = 0.0;
+    }
+
+    #[inline]
+    pub(crate) fn run(&mut self, frames: &mut [f32]) {
+        let slope = 1.0 - 1.0 / self.ratio;
+        for frame in frames.chunks_exact_mut(2) {
+            let peak = frame[0].abs().max(frame[1].abs());
+            let c = if peak > self.envelope {
+                self.attack
+            } else {
+                self.release
+            };
+            self.envelope = c * self.envelope + (1.0 - c) * peak;
+            let gain = if self.envelope > 1e-6 {
+                let db = 20.0 * self.envelope.log10();
+                if db > self.threshold_db {
+                    linear(-(db - self.threshold_db) * slope)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let g = gain * self.makeup;
+            frame[0] *= g;
+            frame[1] *= g;
+        }
+    }
+}
+
+/// Fast-attack brickwall peak limiter with smooth release.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limiter {
+    ceiling: f32,
+    gain: f32,
+    release: f32,
+}
+
+impl Limiter {
+    pub(crate) fn new(rate: f32) -> Self {
+        Self {
+            ceiling: linear(-1.0),
+            gain: 1.0,
+            release: coeff_ms(rate, 50.0),
+        }
+    }
+
+    pub(crate) fn set(&mut self, ceiling_db: f32) {
+        self.ceiling = linear(ceiling_db).max(1e-4);
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.gain = 1.0;
+    }
+
+    #[inline]
+    pub(crate) fn run(&mut self, frames: &mut [f32]) {
+        for frame in frames.chunks_exact_mut(2) {
+            let peak = frame[0].abs().max(frame[1].abs());
+            let target = if peak > self.ceiling {
+                self.ceiling / peak
+            } else {
+                1.0
+            };
+            if target < self.gain {
+                // Instant attack to guarantee the ceiling is not breached.
+                self.gain = target;
+            } else {
+                self.gain = self.release * self.gain + (1.0 - self.release) * target;
+            }
+            frame[0] *= self.gain;
+            frame[1] *= self.gain;
+        }
+    }
+}
+
+fn coeff_ms(rate: f32, ms: f32) -> f32 {
+    (-1.0 / ((ms.max(0.1) * 0.001) * rate.max(1.0))).exp()
+}
+
+/// Freeverb-style damped comb filter.
+struct Comb {
+    buf: Vec<f32>,
+    idx: usize,
+    filter_store: f32,
+}
+
+impl Comb {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: vec![0.0; len.max(1)],
+            idx: 0,
+            filter_store: 0.0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.filter_store = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32, feedback: f32, damp1: f32, damp2: f32) -> f32 {
+        let out = self.buf[self.idx];
+        self.filter_store = out * damp2 + self.filter_store * damp1;
+        self.buf[self.idx] = x + self.filter_store * feedback;
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        out
+    }
+}
+
+/// Allpass filter for reverb diffusion.
+struct Allpass {
+    buf: Vec<f32>,
+    idx: usize,
+}
+
+impl Allpass {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: vec![0.0; len.max(1)],
+            idx: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let bufout = self.buf[self.idx];
+        let out = -x + bufout;
+        self.buf[self.idx] = x + bufout * 0.5;
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        out
+    }
+}
+
+/// Compact Freeverb-style stereo reverb (4 combs + 2 allpasses per channel).
+/// Buffers are pre-allocated once on construction.
+struct Reverb {
+    combs_l: [Comb; 4],
+    combs_r: [Comb; 4],
+    allpass_l: [Allpass; 2],
+    allpass_r: [Allpass; 2],
+    feedback: f32,
+    damp1: f32,
+    damp2: f32,
+    mix: f32,
+    running: bool,
+}
+
+impl Reverb {
+    fn new(rate: f32) -> Self {
+        let scale = rate / 44_100.0;
+        let len = |n: usize| ((n as f32 * scale) as usize).max(1);
+        const COMBS: [usize; 4] = [1116, 1277, 1422, 1617];
+        const ALLPASS: [usize; 2] = [556, 341];
+        const STEREO_SPREAD: usize = 23;
+        Self {
+            combs_l: COMBS.map(|n| Comb::new(len(n))),
+            combs_r: COMBS.map(|n| Comb::new(len(n + STEREO_SPREAD))),
+            allpass_l: ALLPASS.map(|n| Allpass::new(len(n))),
+            allpass_r: ALLPASS.map(|n| Allpass::new(len(n + STEREO_SPREAD))),
+            feedback: 0.7,
+            damp1: 0.2,
+            damp2: 0.8,
+            mix: 0.25,
+            running: false,
+        }
+    }
+
+    fn set(&mut self, room: f32, damp: f32, mix: f32) {
+        self.feedback = 0.7 + room.clamp(0.0, 1.0) * 0.28;
+        self.damp1 = damp.clamp(0.0, 1.0) * 0.4;
+        self.damp2 = 1.0 - self.damp1;
+        self.mix = mix.clamp(0.0, 1.0);
+    }
+
+    fn clear(&mut self) {
+        for c in self.combs_l.iter_mut().chain(&mut self.combs_r) {
+            c.clear();
+        }
+        for a in self.allpass_l.iter_mut().chain(&mut self.allpass_r) {
+            a.clear();
+        }
+    }
+
+    fn run(&mut self, frames: &mut [f32]) {
+        if !self.running {
+            self.clear();
+            self.running = true;
+        }
+        let dry = 1.0 - self.mix;
+        let wet = self.mix;
+        for frame in frames.chunks_exact_mut(2) {
+            let input = (frame[0] + frame[1]) * 0.015;
+            let mut out_l = 0.0f32;
+            let mut out_r = 0.0f32;
+            for c in &mut self.combs_l {
+                out_l += c.process(input, self.feedback, self.damp1, self.damp2);
+            }
+            for c in &mut self.combs_r {
+                out_r += c.process(input, self.feedback, self.damp1, self.damp2);
+            }
+            for a in &mut self.allpass_l {
+                out_l = a.process(out_l);
+            }
+            for a in &mut self.allpass_r {
+                out_r = a.process(out_r);
+            }
+            frame[0] = (frame[0] * dry + out_l * wet).clamp(-1.0, 1.0);
+            frame[1] = (frame[1] * dry + out_r * wet).clamp(-1.0, 1.0);
+        }
+    }
+}
+
+/// Equal-power stereo panning (-1 = left, 0 = center, 1 = right).
+#[inline]
+fn apply_pan(frames: &mut [f32], pan: f32) {
+    if pan == 0.0 {
+        return;
+    }
+    let angle = (pan.clamp(-1.0, 1.0) + 1.0) * (std::f32::consts::FRAC_PI_4);
+    let gl = angle.cos() * std::f32::consts::SQRT_2;
+    let gr = angle.sin() * std::f32::consts::SQRT_2;
+    for frame in frames.chunks_exact_mut(2) {
+        frame[0] *= gl;
+        frame[1] *= gr;
+    }
+}
+
 /// The effects of one input, run in its callback. Real-time safe.
 pub struct FxChain {
     /// Left and right; only at [`RNN_RATE`].
@@ -496,12 +886,15 @@ pub struct FxChain {
     mid: Biquad,
     high: Biquad,
     gate: Gate,
+    comp: Compressor,
+    limiter: Limiter,
     echo: Echo,
+    reverb: Reverb,
     open_at: f32,
     close_at: f32,
 }
 
-fn linear(db: f32) -> f32 {
+pub(crate) fn linear(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
@@ -519,7 +912,10 @@ impl FxChain {
             mid: Biquad::IDENTITY,
             high: Biquad::IDENTITY,
             gate: Gate::new(rate),
+            comp: Compressor::new(rate),
+            limiter: Limiter::new(rate),
             echo: Echo::new(rate),
+            reverb: Reverb::new(rate),
             open_at: 0.0,
             close_at: 0.0,
         }
@@ -536,7 +932,17 @@ impl FxChain {
         self.high = self.high.shelf(rate, 8000.0, s.high_db, true);
         self.open_at = linear(s.gate_db);
         self.close_at = linear(s.gate_db - GATE_HYSTERESIS_DB);
+        self.comp.set(
+            rate,
+            s.comp_threshold_db,
+            s.comp_ratio,
+            s.comp_attack_ms,
+            s.comp_release_ms,
+            s.comp_makeup_db,
+        );
+        self.limiter.set(s.limiter_ceiling_db);
         self.echo.set(rate, &s);
+        self.reverb.set(s.reverb_room, s.reverb_damp, s.reverb_mix);
     }
 
     /// Processes interleaved stereo frames in place.
@@ -585,11 +991,27 @@ impl FxChain {
                 frame[1] *= g;
             }
         }
+        if s.comp {
+            self.comp.run(frames);
+        } else {
+            self.comp.reset();
+        }
         if s.echo {
             self.echo.run(frames);
         } else {
             self.echo.running = false;
         }
+        if s.reverb {
+            self.reverb.run(frames);
+        } else {
+            self.reverb.running = false;
+        }
+        if s.limiter {
+            self.limiter.run(frames);
+        } else {
+            self.limiter.reset();
+        }
+        apply_pan(frames, s.pan);
     }
 }
 
@@ -863,11 +1285,96 @@ mod tests {
             low_cut_hz: f32::NAN,
             low_db: 40.0,
             gate_db: -500.0,
+            comp_ratio: 100.0,
+            limiter_ceiling_db: 5.0,
+            reverb_room: -1.0,
+            pan: 2.0,
             ..Default::default()
         }
         .sanitized();
         assert_eq!(s.low_cut_hz, 0.0);
         assert_eq!(s.low_db, 12.0);
         assert_eq!(s.gate_db, -90.0);
+        assert_eq!(s.comp_ratio, 20.0);
+        assert_eq!(s.limiter_ceiling_db, 0.0);
+        assert_eq!(s.reverb_room, 0.0);
+        assert_eq!(s.pan, 1.0);
+    }
+
+    #[test]
+    fn compressor_attenuates_above_threshold() {
+        let s = FxSettings {
+            comp: true,
+            comp_threshold_db: -20.0,
+            comp_ratio: 4.0,
+            comp_attack_ms: 1.0,
+            comp_release_ms: 50.0,
+            comp_makeup_db: 0.0,
+            ..Default::default()
+        };
+        // -6 dBFS (0.5) is 14 dB above -20 dBFS -> compressed noticeably.
+        let loud = run(s, sine(440.0, 0.5, 19_200));
+        assert!(peak(&loud) < 0.35, "got {}", peak(&loud));
+        // -30 dBFS (0.0316) is below threshold -> untouched.
+        let quiet = run(s, sine(440.0, 0.03, 9600));
+        assert!((peak(&quiet) - 0.03).abs() < 1e-3);
+    }
+
+    #[test]
+    fn limiter_enforces_ceiling() {
+        let ceiling_db = -6.0;
+        let ceiling = linear(ceiling_db);
+        let s = FxSettings {
+            limiter: true,
+            limiter_ceiling_db: ceiling_db,
+            ..Default::default()
+        };
+        let out = run(s, sine(440.0, 0.95, 9600));
+        let max_sample = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            max_sample <= ceiling + 1e-4,
+            "max {max_sample} exceeded ceiling {ceiling}"
+        );
+    }
+
+    #[test]
+    fn reverb_adds_tail_after_impulse() {
+        let s = FxSettings {
+            reverb: true,
+            reverb_room: 0.7,
+            reverb_damp: 0.3,
+            reverb_mix: 0.5,
+            ..Default::default()
+        };
+        let mut buf = vec![0.0f32; 24_000 * 2];
+        buf[0] = 0.8;
+        buf[1] = 0.8;
+        let out = run(s, buf);
+        let tail_peak = out[2000..20_000].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(tail_peak > 1e-3, "expected reverb tail, got {tail_peak}");
+    }
+
+    #[test]
+    fn pan_steers_stereo_balance() {
+        let input = sine(440.0, 0.5, 2000);
+        let left = run(
+            FxSettings {
+                pan: -1.0,
+                ..Default::default()
+            },
+            input.clone(),
+        );
+        assert!(left[100] != 0.0);
+        assert!(left[101].abs() < 1e-5);
+
+        let right = run(
+            FxSettings {
+                pan: 1.0,
+                ..Default::default()
+            },
+            input,
+        );
+        assert!(right[100].abs() < 1e-5);
+        assert!(right[101] != 0.0);
     }
 }
