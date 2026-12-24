@@ -495,6 +495,7 @@ pub fn initial_config() -> Config {
                 buffer_ms: 40,
                 master: Default::default(),
                 release_secs: 30,
+                fx: Default::default(),
             })
             .into_iter()
             .collect(),
@@ -503,6 +504,8 @@ pub fn initial_config() -> Config {
         usb_cable: false,
         usb_cables: 1,
         sounds: Vec::new(),
+        record_dir: String::new(),
+        record_format: Default::default(),
     }
     .normalized()
 }
@@ -723,12 +726,15 @@ mod tests {
                 buffer_ms: 40,
                 master: Default::default(),
                 release_secs: 30,
+                fx: Default::default(),
             }],
             gains: vec![],
             presets: vec![],
             usb_cable: false,
             usb_cables: 1,
             sounds: Vec::new(),
+            record_dir: String::new(),
+            record_format: Default::default(),
         }
         .normalized()
     }

@@ -740,12 +740,15 @@ mod tests {
                 buffer_ms: 60,
                 master: Default::default(),
                 release_secs: 30,
+                fx: Default::default(),
             }],
             gains: vec![],
             presets: vec![],
             usb_cable: false,
             usb_cables: 1,
             sounds: Vec::new(),
+            record_dir: String::new(),
+            record_format: Default::default(),
         }
         .normalized();
         let json = serde_json::to_value(Push::State(&State::of(&config))).unwrap();

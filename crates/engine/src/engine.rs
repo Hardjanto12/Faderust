@@ -250,6 +250,7 @@ pub struct Engine<B: AudioBackend> {
     out_fx: Vec<Arc<OutputFx>>,
     /// Optional stereo WAV recorder per output bus.
     recorders: Vec<Recorder>,
+    in_recorders: Vec<Recorder>,
     /// Ducking settings per input, stable across reconnections.
     duck: Vec<Arc<InputDuck>>,
     /// Last callback peak of every input, read by the ducked ones.
@@ -330,6 +331,7 @@ impl<B: AudioBackend> Engine<B> {
             fx: (0..n_in).map(|_| Arc::default()).collect(),
             out_fx: (0..n_out).map(|_| Arc::default()).collect(),
             recorders: (0..n_out).map(|_| Recorder::new()).collect(),
+            in_recorders: (0..n_in).map(|_| Recorder::new()).collect(),
             duck: (0..n_in).map(|_| Arc::default()).collect(),
             levels: Arc::new(Levels::new(n_in)),
             idle: (0..n_out).map(|_| Idle::default()).collect(),
@@ -359,9 +361,14 @@ impl<B: AudioBackend> Engine<B> {
         &self.out_fx[output]
     }
 
-    /// Stereo WAV recorder tap attached to `output`.
+    /// Stereo recorder tap attached to `output`.
     pub fn output_recorder(&self, output: usize) -> &Recorder {
         &self.recorders[output]
+    }
+
+    /// Stereo recorder tap attached to `input` (post-FX, for multitrack recording).
+    pub fn input_recorder(&self, input: usize) -> &Recorder {
+        &self.in_recorders[input]
     }
 
     /// Ducking settings of `input`; changes apply while it plays.
@@ -811,6 +818,7 @@ impl<B: AudioBackend> Engine<B> {
                 matrix: Arc::clone(&self.matrix),
             },
         );
+        node = node.with_recorder(self.in_recorders[i].clone());
         let (flag, on_error) = error_flag(state);
         let channels = format.channels as usize;
         let stream = match self.backend.open_input(

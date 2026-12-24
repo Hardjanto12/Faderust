@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 
 use faderust_core::audio::{Command, Notice, UiState};
 use faderust_core::config::{Config as CoreConfig, InputEntry};
-use faderust_core::config::{Duck, Fx as CoreFx, Gain};
+use faderust_core::config::{
+    Duck, Fx as CoreFx, Gain, OutputFx as CoreOutputFx, RecordFormat as CoreRecordFormat,
+};
 use faderust_core::selftest::Check;
 use faderust_core::update::Update;
 use faderust_core::{cable, AppState, Apps, Devices, Host, StreamDeckStatus, WindowsAudio};
@@ -55,14 +57,14 @@ use style::{key, Look};
 const LOGO: &[u8] = include_bytes!("../assets/logo.png");
 
 pub const RELEASE: &[(u32, &str)] = &[
-    (0, "Nie frei"),
-    (5, "Frei nach 5 s"),
-    (30, "Frei nach 30 s"),
-    (120, "Frei nach 2 min"),
+    (0, "Never release"),
+    (5, "Release after 5 s"),
+    (30, "Release after 30 s"),
+    (120, "Release after 2 min"),
 ];
-pub const HIDE_AFTER: &[&str] = &["Beendete", "Nie", "Nach 5 s", "Nach 2 min"];
+pub const HIDE_AFTER: &[&str] = &["Closed", "Never", "After 5 s", "After 2 min"];
 
-/// Stored in `ui.json` for "Beendete": hide only programs that are closed.
+/// Stored in `ui.json` for "Closed": hide only programs that are closed.
 const CLOSED_ONLY: u64 = u64::MAX;
 
 /// Row before a strip move and the `(output, dB)` pairs the move applied.
@@ -133,6 +135,10 @@ pub struct Strip {
     hist: Vec<f32>,
     /// Row before the strip fader started moving, see [`App::move_strip`].
     anchor: Option<Anchor>,
+    /// True while per-input recording is active on this strip.
+    pub recording: bool,
+    /// Frames written in the current per-input recording.
+    pub rec_frames: u64,
 }
 
 pub struct Out {
@@ -155,6 +161,10 @@ pub struct Out {
     target: f32,
     /// Was playing at the last snapshot (a hidden output returns with sound).
     playing: bool,
+    /// True while WAV recording is active on this output bus.
+    pub recording: bool,
+    /// Frames written in the current recording.
+    pub rec_frames: u64,
 }
 
 /// Index the design preview's sample strips carry: messages for it are
@@ -195,6 +205,8 @@ impl Strip {
                 .map(|k| 0.45 + 0.35 * (k as f32 * 0.35).sin() * (k as f32 / HIST_LEN as f32))
                 .collect(),
             anchor: None,
+            recording: false,
+            rec_frames: 0,
         }
     }
 }
@@ -217,6 +229,8 @@ impl Out {
             vel: 0.0,
             target: shown,
             playing: true,
+            recording: false,
+            rec_frames: 0,
         }
     }
 }
@@ -233,6 +247,19 @@ pub struct Fx {
     pub echo_ms: f32,
     pub echo_feedback: f32,
     pub echo_mix: f32,
+    pub comp: bool,
+    pub comp_threshold_db: f32,
+    pub comp_ratio: f32,
+    pub comp_attack_ms: f32,
+    pub comp_release_ms: f32,
+    pub comp_makeup_db: f32,
+    pub limiter: bool,
+    pub limiter_ceiling_db: f32,
+    pub reverb: bool,
+    pub reverb_room: f32,
+    pub reverb_damp: f32,
+    pub reverb_mix: f32,
+    pub pan: f32,
 }
 
 impl From<CoreFx> for Fx {
@@ -248,6 +275,19 @@ impl From<CoreFx> for Fx {
             echo_ms: f.echo_ms,
             echo_feedback: f.echo_feedback,
             echo_mix: f.echo_mix,
+            comp: f.comp,
+            comp_threshold_db: f.comp_threshold_db,
+            comp_ratio: f.comp_ratio,
+            comp_attack_ms: f.comp_attack_ms,
+            comp_release_ms: f.comp_release_ms,
+            comp_makeup_db: f.comp_makeup_db,
+            limiter: f.limiter,
+            limiter_ceiling_db: f.limiter_ceiling_db,
+            reverb: f.reverb,
+            reverb_room: f.reverb_room,
+            reverb_damp: f.reverb_damp,
+            reverb_mix: f.reverb_mix,
+            pan: f.pan,
         }
     }
 }
@@ -267,6 +307,19 @@ impl From<&Fx> for CoreFx {
             echo_ms: f.echo_ms,
             echo_feedback: f.echo_feedback,
             echo_mix: f.echo_mix,
+            comp: f.comp,
+            comp_threshold_db: f.comp_threshold_db,
+            comp_ratio: f.comp_ratio,
+            comp_attack_ms: f.comp_attack_ms,
+            comp_release_ms: f.comp_release_ms,
+            comp_makeup_db: f.comp_makeup_db,
+            limiter: f.limiter,
+            limiter_ceiling_db: f.limiter_ceiling_db,
+            reverb: f.reverb,
+            reverb_room: f.reverb_room,
+            reverb_damp: f.reverb_damp,
+            reverb_mix: f.reverb_mix,
+            pan: f.pan,
         }
     }
 }
@@ -288,6 +341,7 @@ pub enum Dialog {
     Soundboard,
     Help,
     Fx(usize),
+    OutFx(usize),
 }
 
 pub struct App {
@@ -392,6 +446,10 @@ pub struct App {
     pub strips: Vec<Strip>,
     pub outs: Vec<Out>,
     pub fx: Vec<Fx>,
+    /// Per-output bus processing: 6-band EQ, limiter, sync delay.
+    pub out_fx: Vec<CoreOutputFx>,
+    /// Preferred file format for output & multitrack recordings.
+    pub record_format: CoreRecordFormat,
     /// Ducking per input, like `fx`.
     pub duck: Vec<Duck>,
     pub presets: Vec<String>,
@@ -491,7 +549,28 @@ pub enum Edit {
     EqStyle(usize, [f32; 3]),
     EchoFeedback(usize, f32),
     EchoMix(usize, f32),
+    Comp(usize, bool),
+    CompThreshold(usize, f32),
+    CompRatio(usize, f32),
+    CompAttack(usize, f32),
+    CompRelease(usize, f32),
+    CompMakeup(usize, f32),
+    Limiter(usize, bool),
+    LimiterCeiling(usize, f32),
+    Reverb(usize, bool),
+    ReverbRoom(usize, f32),
+    ReverbDamp(usize, f32),
+    ReverbMix(usize, f32),
+    Pan(usize, f32),
     ResetFx(usize),
+    OutEqEnabled(usize, bool),
+    OutEqGain(usize, usize, f32),
+    OutEqFreq(usize, usize, f32),
+    OutEqQ(usize, usize, f32),
+    OutLimiter(usize, bool),
+    OutLimiterCeiling(usize, f32),
+    OutDelayMs(usize, f32),
+    OutFxReset(usize),
     /// Which input lowers this one (none = off).
     DuckTrigger(usize, Option<usize>),
     DuckThreshold(usize, f32),
@@ -671,6 +750,14 @@ pub enum Message {
     TestBuildsLoaded(Result<Vec<faderust_core::update::TestBuild>, String>),
     /// A press on an output's device line: release it, or open it again.
     ToggleRelease(usize),
+    /// Starts or stops WAV recording on an output bus.
+    ToggleRecord(usize),
+    /// Starts or stops per-input recording on a strip (post-FX).
+    ToggleInputRecord(usize),
+    /// Starts or stops multitrack recording of all connected inputs.
+    ToggleMultitrack,
+    /// Selects the file format for new recordings.
+    RecordFormat(CoreRecordFormat),
     InstallUpdate,
     UpdateInstalled(Result<(), String>),
     /// The test build was downloaded ahead of time (its key, the outcome).
@@ -704,7 +791,10 @@ impl Message {
                 | Message::Master(SAMPLE, _)
                 | Message::MasterMute(SAMPLE)
                 | Message::ToggleRelease(SAMPLE)
+                | Message::ToggleRecord(SAMPLE)
+                | Message::ToggleInputRecord(SAMPLE)
                 | Message::Open(Some(Dialog::Fx(SAMPLE)))
+                | Message::Open(Some(Dialog::OutFx(SAMPLE)))
                 | Message::Edit(
                     Edit::Dismiss(SAMPLE) | Edit::Echo(SAMPLE, _) | Edit::HideOut(SAMPLE, _)
                 )
@@ -1328,7 +1418,8 @@ impl App {
         match (self.dialog, self.dialog_win) {
             (Some(d), None) => {
                 let size = match d {
-                    Dialog::Fx(_) => Size::new(1120.0, 820.0),
+                    Dialog::Fx(_) => Size::new(1120.0, 860.0),
+                    Dialog::OutFx(_) => Size::new(1040.0, 680.0),
                     Dialog::Settings => Size::new(1200.0, 820.0),
                     Dialog::Log | Dialog::Selftest => Size::new(900.0, 700.0),
                     _ => Size::new(820.0, 720.0),
@@ -1387,6 +1478,7 @@ impl App {
             Dialog::Soundboard => "Soundboard",
             Dialog::Help => "Erste Schritte",
             Dialog::Fx(_) => "Effekte",
+            Dialog::OutFx(_) => "Output Effects",
         }
     }
 
@@ -1759,6 +1851,7 @@ impl App {
                 "design" => Some(Dialog::Settings),
                 "apps" => Some(Dialog::Apps),
                 "fx" => Some(Dialog::Fx(0)),
+                "outfx" => Some(Dialog::OutFx(0)),
                 "log" => Some(Dialog::Log),
                 "selftest" => Some(Dialog::Selftest),
                 "soundboard" => Some(Dialog::Soundboard),
@@ -1863,6 +1956,8 @@ impl App {
             strips: vec![],
             outs: vec![],
             fx: vec![],
+            out_fx: vec![],
+            record_format: CoreRecordFormat::default(),
             duck: vec![],
             presets: vec![],
             sounds: vec![],
@@ -2025,6 +2120,8 @@ impl App {
                 row: vec![],
                 hist: Vec::new(),
                 anchor: None,
+                recording: false,
+                rec_frames: 0,
             });
             self.fx.push(CoreFx::default().into());
             self.duck.push(Duck::default());
@@ -2087,6 +2184,8 @@ impl App {
                     self.duck[i] = duck;
                 }
             }
+            s.recording = d.recording;
+            s.rec_frames = d.rec_frames;
             s.shown = ease(s.shown, s.target, dt);
             peak_step(&mut s.peak, &mut s.peak_hold, s.shown, dt);
             if glide(&mut s.pos, &mut s.vel, s.db, dt, smooth) {
@@ -2109,10 +2208,23 @@ impl App {
                 vel: 0.0,
                 target: -120.0,
                 playing: false,
+                recording: false,
+                rec_frames: 0,
             });
         }
         self.outs.truncate(snap.outputs.len());
-        for (m, d) in self.outs.iter_mut().zip(&snap.outputs) {
+        while self.out_fx.len() < snap.outputs.len() {
+            self.out_fx.push(CoreOutputFx::default());
+        }
+        self.out_fx.truncate(snap.outputs.len());
+        for (o, (m, d)) in self.outs.iter_mut().zip(&snap.outputs).enumerate() {
+            if self.dialog != Some(Dialog::OutFx(o)) {
+                if let Some(fx) = d.out_fx {
+                    self.out_fx[o] = fx;
+                }
+            }
+            m.recording = d.recording;
+            m.rec_frames = d.rec_frames;
             if m.label.is_empty() {
                 m.hidden = self.prefs.hidden_outputs.contains(&d.label);
             }
@@ -2582,6 +2694,59 @@ impl App {
             Message::Level(i, db) => self.move_strip(i, db),
             Message::Cell(i, o, pos) => self.set_cell(i, o, scale::clamp(scale::from_pos(pos))),
             Message::ToggleRelease(o) => self.send(Command::ToggleRelease(o)),
+            Message::ToggleRecord(o) => {
+                if let Some(m) = self.outs.get(o) {
+                    if m.recording {
+                        self.send(Command::StopRecording(o));
+                    } else {
+                        let label = m.label.clone();
+                        let dir = self.config().record_dir;
+                        let fmt = self.record_format;
+                        match files::record_save_path(&label, &dir, fmt.extension(), fmt.label()) {
+                            Ok(Some(path)) => self.send(Command::StartRecording(o, path, fmt)),
+                            Ok(None) => {}
+                            Err(err) => self.say("error", err),
+                        }
+                    }
+                }
+            }
+            Message::ToggleInputRecord(i) => {
+                if let Some(s) = self.strips.get(i) {
+                    if s.recording {
+                        self.send(Command::StopInputRecording(i));
+                    } else {
+                        let label = s.label.clone();
+                        let dir = self.config().record_dir;
+                        let fmt = self.record_format;
+                        match files::record_save_path(&label, &dir, fmt.extension(), fmt.label()) {
+                            Ok(Some(path)) => {
+                                self.send(Command::StartInputRecording(i, path, fmt))
+                            }
+                            Ok(None) => {}
+                            Err(err) => self.say("error", err),
+                        }
+                    }
+                }
+            }
+            Message::ToggleMultitrack => {
+                if self.strips.iter().any(|s| s.recording) {
+                    self.send(Command::StopMultitrackRecording);
+                } else {
+                    let dir = self.config().record_dir;
+                    let fmt = self.record_format;
+                    match files::record_folder_path(&dir) {
+                        Ok(Some(folder)) => {
+                            self.send(Command::StartMultitrackRecording(folder, fmt))
+                        }
+                        Ok(None) => {}
+                        Err(err) => self.say("error", err),
+                    }
+                }
+            }
+            Message::RecordFormat(fmt) => {
+                self.record_format = fmt;
+                self.send(Command::SetRecordFormat(fmt));
+            }
             Message::Master(o, db) => {
                 if let Some(m) = self.outs.get_mut(o) {
                     m.db = db;
@@ -2815,6 +2980,14 @@ impl App {
         }
     }
 
+    fn set_out_fx(&mut self, o: usize, f: impl FnOnce(&mut CoreOutputFx)) {
+        if let Some(fx) = self.out_fx.get_mut(o) {
+            f(fx);
+            let core = *fx;
+            self.send(Command::SetOutputFx(o, core));
+        }
+    }
+
     fn set_duck(&mut self, i: usize, f: impl FnOnce(&mut Duck)) {
         if let Some(duck) = self.duck.get_mut(i) {
             f(duck);
@@ -2847,10 +3020,43 @@ impl App {
             Edit::EqStyle(i, gains) => self.set_fx(i, |f| f.eq = gains),
             Edit::EchoFeedback(i, v) => self.set_fx(i, |f| f.echo_feedback = v),
             Edit::EchoMix(i, v) => self.set_fx(i, |f| f.echo_mix = v),
+            Edit::Comp(i, on) => self.set_fx(i, |f| f.comp = on),
+            Edit::CompThreshold(i, v) => self.set_fx(i, |f| f.comp_threshold_db = v),
+            Edit::CompRatio(i, v) => self.set_fx(i, |f| f.comp_ratio = v),
+            Edit::CompAttack(i, v) => self.set_fx(i, |f| f.comp_attack_ms = v),
+            Edit::CompRelease(i, v) => self.set_fx(i, |f| f.comp_release_ms = v),
+            Edit::CompMakeup(i, v) => self.set_fx(i, |f| f.comp_makeup_db = v),
+            Edit::Limiter(i, on) => self.set_fx(i, |f| f.limiter = on),
+            Edit::LimiterCeiling(i, v) => self.set_fx(i, |f| f.limiter_ceiling_db = v),
+            Edit::Reverb(i, on) => self.set_fx(i, |f| f.reverb = on),
+            Edit::ReverbRoom(i, v) => self.set_fx(i, |f| f.reverb_room = v),
+            Edit::ReverbDamp(i, v) => self.set_fx(i, |f| f.reverb_damp = v),
+            Edit::ReverbMix(i, v) => self.set_fx(i, |f| f.reverb_mix = v),
+            Edit::Pan(i, v) => self.set_fx(i, |f| f.pan = v),
             Edit::ResetFx(i) => {
                 self.set_fx(i, |f| *f = CoreFx::default().into());
                 self.set_duck(i, |d| *d = Duck::default());
             }
+            Edit::OutEqEnabled(o, on) => self.set_out_fx(o, |f| f.eq_enabled = on),
+            Edit::OutEqGain(o, b, v) => self.set_out_fx(o, |f| {
+                if let Some(band) = f.eq.get_mut(b) {
+                    band.gain_db = v;
+                }
+            }),
+            Edit::OutEqFreq(o, b, v) => self.set_out_fx(o, |f| {
+                if let Some(band) = f.eq.get_mut(b) {
+                    band.freq_hz = v;
+                }
+            }),
+            Edit::OutEqQ(o, b, v) => self.set_out_fx(o, |f| {
+                if let Some(band) = f.eq.get_mut(b) {
+                    band.q = v;
+                }
+            }),
+            Edit::OutLimiter(o, on) => self.set_out_fx(o, |f| f.limiter = on),
+            Edit::OutLimiterCeiling(o, v) => self.set_out_fx(o, |f| f.limiter_ceiling_db = v),
+            Edit::OutDelayMs(o, v) => self.set_out_fx(o, |f| f.delay_ms = v),
+            Edit::OutFxReset(o) => self.set_out_fx(o, |f| *f = CoreOutputFx::default()),
             Edit::Refresh => {
                 let t = self.refresh_dialog();
                 self.jobs.push(t);
@@ -3029,6 +3235,7 @@ impl App {
                             buffer_ms: 60,
                             master: Default::default(),
                             release_secs: 30,
+                            fx: Default::default(),
                         });
                         for row in c
                             .gains
@@ -3054,6 +3261,7 @@ impl App {
                             buffer_ms: 30,
                             master: Default::default(),
                             release_secs: 30,
+                            fx: Default::default(),
                         });
                         // The first input (usually the microphone) at 0 dB, the rest muted.
                         for row in c
@@ -4648,26 +4856,104 @@ impl App {
                 if self.prefs.button_row && !self.is_mini() {
                     // Same height as the one-row keys of the strips.
                     Element::from(
-                        button(Self::key_icon(
-                            icons::Glyph::Mute,
-                            if m.muted {
-                                Look::Danger
-                            } else {
-                                Look::Secondary
-                            },
-                        ))
-                        .width(Length::Fill)
-                        .height(28)
-                        .padding(0)
-                        .on_press(Message::MasterMute(o))
-                        .style(mute_style(m.muted)),
+                        row![
+                            button(Self::key_icon(
+                                icons::Glyph::Mute,
+                                if m.muted {
+                                    Look::Danger
+                                } else {
+                                    Look::Secondary
+                                },
+                            ))
+                            .width(Length::Fill)
+                            .height(28)
+                            .padding(0)
+                            .on_press(Message::MasterMute(o))
+                            .style(mute_style(m.muted)),
+                            dialogs::tip(
+                                button(Self::key_icon(icons::Glyph::Sliders, Look::Secondary))
+                                    .width(28)
+                                    .height(28)
+                                    .padding(0)
+                                    .on_press(Message::Open(Some(Dialog::OutFx(o))))
+                                    .style(key(Look::Secondary)),
+                                "Output Effects",
+                            ),
+                            dialogs::tip(
+                                button(
+                                    text(if m.recording { "■" } else { "●" })
+                                        .size(12)
+                                        .color(if m.recording {
+                                            Color::WHITE
+                                        } else {
+                                            danger()
+                                        })
+                                        .center(),
+                                )
+                                .width(28)
+                                .height(28)
+                                .padding(0)
+                                .on_press(Message::ToggleRecord(o))
+                                .style(if m.recording {
+                                    key(Look::Danger)
+                                } else {
+                                    key(Look::Secondary)
+                                }),
+                                if m.recording {
+                                    "Stop recording"
+                                } else {
+                                    "Start recording"
+                                },
+                            ),
+                        ]
+                        .spacing(4),
                     )
                 } else {
                     column![
                         Self::mute_button(m.muted, Message::MasterMute(o), "MUTE"),
-                        space().height(if self.is_mini() { 0 } else { 24 }),
+                        if self.is_mini() {
+                            Element::from(space().height(0))
+                        } else {
+                            row![
+                                button(
+                                    text("FX")
+                                        .size(10)
+                                        .font(BOLD)
+                                        .color(text_color())
+                                        .center(),
+                                )
+                                .width(Length::Fill)
+                                .height(22)
+                                .padding(0)
+                                .on_press(Message::Open(Some(Dialog::OutFx(o))))
+                                .style(key(Look::Secondary)),
+                                button(
+                                    text(if m.recording { "STOP" } else { "REC" })
+                                        .size(10)
+                                        .font(BOLD)
+                                        .color(if m.recording {
+                                            Color::WHITE
+                                        } else {
+                                            danger()
+                                        })
+                                        .center(),
+                                )
+                                .width(Length::Fill)
+                                .height(22)
+                                .padding(0)
+                                .on_press(Message::ToggleRecord(o))
+                                .style(if m.recording {
+                                    key(Look::Danger)
+                                } else {
+                                    key(Look::Secondary)
+                                }),
+                            ]
+                            .spacing(4)
+                            .width(Length::Fill)
+                            .into()
+                        },
                     ]
-                    .spacing(8)
+                    .spacing(6)
                     .align_x(Horizontal::Center)
                     .into()
                 },

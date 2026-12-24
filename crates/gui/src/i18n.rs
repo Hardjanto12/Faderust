@@ -489,11 +489,8 @@ const TABLE: &[(&str, &str)] = &[
     ("Englisch", "English"),
 ];
 
-/// The text in the current language.
+/// Translates legacy German source keys to English.
 pub fn tr(de: &str) -> String {
-    if !faderust_core::lang::is_english() {
-        return de.to_string();
-    }
     TABLE
         .iter()
         .find(|(g, _)| *g == de)

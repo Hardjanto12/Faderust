@@ -77,11 +77,11 @@ pub fn device_label(name: &str) -> String {
         "digital",
         "playback",
     ]) {
-        format!("Faderust Kabel{nr} (Wiedergabe)")
+        format!("Faderust Cable{nr} (Playback)")
     } else if starts(&["microphone", "mikrofon", "recording"]) {
-        format!("Faderust Kabel{nr} (Aufnahme)")
+        format!("Faderust Cable{nr} (Recording)")
     } else {
-        format!("Faderust Kabel{nr}")
+        format!("Faderust Cable{nr}")
     }
 }
 
@@ -121,11 +121,11 @@ mod tests {
     fn labels_name_the_cable_and_its_end() {
         assert_eq!(
             device_label("Speakers (Faderust Cable)"),
-            "Faderust Kabel (Wiedergabe)"
+            "Faderust Cable (Playback)"
         );
         assert_eq!(
             device_label("Microphone (Faderust Cable 3)"),
-            "Faderust Kabel 3 (Aufnahme)"
+            "Faderust Cable 3 (Recording)"
         );
         assert_eq!(device_label("Realtek"), "Realtek");
     }

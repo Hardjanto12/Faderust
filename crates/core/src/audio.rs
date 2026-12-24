@@ -68,6 +68,22 @@ pub enum Command {
     /// Mute of a whole input.
     SetInputMuted(usize, bool),
     SetFx(usize, Fx),
+    /// Per-output processing: 6-band EQ, limiter, sync delay.
+    SetOutputFx(usize, crate::config::OutputFx),
+    /// Starts recording an output bus to the given path.
+    StartRecording(usize, PathBuf, crate::config::RecordFormat),
+    /// Stops recording an output bus.
+    StopRecording(usize),
+    /// Starts recording a single input (post-FX) to the given path.
+    StartInputRecording(usize, PathBuf, crate::config::RecordFormat),
+    /// Stops recording a single input.
+    StopInputRecording(usize),
+    /// Starts multitrack recording of all connected inputs into `dir`.
+    StartMultitrackRecording(PathBuf, crate::config::RecordFormat),
+    /// Stops all active per-input recordings.
+    StopMultitrackRecording,
+    /// Saves the preferred recording format in config.
+    SetRecordFormat(crate::config::RecordFormat),
     /// Ducking of an input.
     SetDuck(usize, crate::config::Duck),
     /// The gains in the config changed as a whole (preset loaded).
@@ -119,9 +135,22 @@ pub struct UiDevice {
     /// Outputs only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub master: Option<crate::config::Gain>,
+    /// Outputs only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out_fx: Option<crate::config::OutputFx>,
+    /// Outputs only: true while WAV recording is active on this bus.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recording: bool,
+    /// Outputs only: frames written in the current recording.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub rec_frames: u64,
     /// Inputs only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -202,6 +231,9 @@ fn build(config: &Config, skip: Option<&str>) -> Option<Engine<CpalBackend>> {
     for (i, input) in config.inputs.iter().enumerate() {
         engine.input_fx(i).set(input.fx.into());
         engine.input_duck(i).set(input.duck.into());
+    }
+    for (o, out) in config.outputs.iter().enumerate() {
+        engine.output_fx(o).set(out.fx.into());
     }
     Some(engine)
 }
@@ -428,6 +460,233 @@ fn run(
                                     e.input_fx(i).set(settings);
                                 }
                                 dirty_since.get_or_insert_with(Instant::now);
+                            }
+                        }
+                        Command::SetOutputFx(o, fx) => {
+                            let mut c = config.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(out) = c.outputs.get_mut(o) {
+                                let settings =
+                                    faderust_engine::OutputFxSettings::from(fx).sanitized();
+                                out.fx = settings.into();
+                                if let Some(e) = &engine {
+                                    e.output_fx(o).set(settings);
+                                }
+                                dirty_since.get_or_insert_with(Instant::now);
+                            }
+                        }
+                        Command::SetRecordFormat(fmt) => {
+                            let mut c = config.lock().unwrap_or_else(|e| e.into_inner());
+                            c.record_format = fmt;
+                            dirty_since.get_or_insert_with(Instant::now);
+                        }
+                        Command::StartRecording(o, path, fmt) => {
+                            let Some(e) = &engine else {
+                                host.notice(Notice {
+                                    level: "error",
+                                    text: "Audio engine is not running.".into(),
+                                });
+                                continue;
+                            };
+                            if o >= e.outputs().len() {
+                                continue;
+                            }
+                            let rate = e.outputs()[o]
+                                .device
+                                .as_ref()
+                                .map_or(48_000, |(_, f)| f.sample_rate);
+                            match e
+                                .output_recorder(o)
+                                .start_with_format(path.clone(), rate, fmt.into())
+                            {
+                                Ok(()) => host.notice(Notice {
+                                    level: "info",
+                                    text: format!(
+                                        "Recording started ({}): {}",
+                                        fmt.label(),
+                                        path.display()
+                                    ),
+                                }),
+                                Err(err) => host.notice(Notice {
+                                    level: "error",
+                                    text: format!("Recording failed: {err}"),
+                                }),
+                            }
+                        }
+                        Command::StopRecording(o) => {
+                            if let Some(e) = &engine {
+                                if o < e.outputs().len() {
+                                    match e.output_recorder(o).stop() {
+                                        Ok(stats) => {
+                                            let secs = stats.frames_written as f64
+                                                / stats.sample_rate.max(1) as f64;
+                                            let text = if stats.frames_dropped > 0 {
+                                                format!(
+                                                    "Recording saved ({secs:.1} s, {} frames dropped).",
+                                                    stats.frames_dropped
+                                                )
+                                            } else {
+                                                format!("Recording saved ({secs:.1} s).")
+                                            };
+                                            host.notice(Notice {
+                                                level: "info",
+                                                text,
+                                            });
+                                        }
+                                        Err(err) => host.notice(Notice {
+                                            level: "error",
+                                            text: format!("Could not stop recording: {err}"),
+                                        }),
+                                    }
+                                }
+                            }
+                        }
+                        Command::StartInputRecording(i, path, fmt) => {
+                            let Some(e) = &engine else {
+                                host.notice(Notice {
+                                    level: "error",
+                                    text: "Audio engine is not running.".into(),
+                                });
+                                continue;
+                            };
+                            if i >= e.inputs().len() {
+                                continue;
+                            }
+                            let rate = e.inputs()[i]
+                                .device
+                                .as_ref()
+                                .map_or(48_000, |(_, f)| f.sample_rate);
+                            match e
+                                .input_recorder(i)
+                                .start_with_format(path.clone(), rate, fmt.into())
+                            {
+                                Ok(()) => host.notice(Notice {
+                                    level: "info",
+                                    text: format!(
+                                        "Track recording started ({}): {}",
+                                        fmt.label(),
+                                        path.display()
+                                    ),
+                                }),
+                                Err(err) => host.notice(Notice {
+                                    level: "error",
+                                    text: format!("Track recording failed: {err}"),
+                                }),
+                            }
+                        }
+                        Command::StopInputRecording(i) => {
+                            if let Some(e) = &engine {
+                                if i < e.inputs().len() {
+                                    match e.input_recorder(i).stop() {
+                                        Ok(stats) => {
+                                            let secs = stats.frames_written as f64
+                                                / stats.sample_rate.max(1) as f64;
+                                            host.notice(Notice {
+                                                level: "info",
+                                                text: format!(
+                                                    "Track saved ({secs:.1} s, {}).",
+                                                    crate::config::RecordFormat::from(stats.format).label()
+                                                ),
+                                            });
+                                        }
+                                        Err(err) => host.notice(Notice {
+                                            level: "error",
+                                            text: format!("Could not stop track recording: {err}"),
+                                        }),
+                                    }
+                                }
+                            }
+                        }
+                        Command::StartMultitrackRecording(dir, fmt) => {
+                            let Some(e) = &engine else {
+                                host.notice(Notice {
+                                    level: "error",
+                                    text: "Audio engine is not running.".into(),
+                                });
+                                continue;
+                            };
+                            let stamp = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            let session_dir = dir.join(format!("faderust-multitrack-{stamp}"));
+                            if let Err(err) = std::fs::create_dir_all(&session_dir) {
+                                host.notice(Notice {
+                                    level: "error",
+                                    text: format!("Could not create folder: {err}"),
+                                });
+                                continue;
+                            }
+                            let labels: Vec<String> = config
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .inputs
+                                .iter()
+                                .map(|inp| inp.label.clone())
+                                .collect();
+                            let mut started = 0usize;
+                            for (i, label) in labels.iter().enumerate() {
+                                if i >= e.inputs().len() || e.input_recorder(i).is_recording() {
+                                    continue;
+                                }
+                                let Some((_, format_info)) = e.inputs()[i].device.as_ref() else {
+                                    continue;
+                                };
+                                let safe: String = label
+                                    .chars()
+                                    .map(|c| {
+                                        if c.is_alphanumeric() || c == '-' || c == '_' {
+                                            c
+                                        } else {
+                                            '_'
+                                        }
+                                    })
+                                    .collect();
+                                let file = session_dir.join(format!(
+                                    "{:02}-{}.{}",
+                                    i + 1,
+                                    safe,
+                                    fmt.extension()
+                                ));
+                                if e.input_recorder(i)
+                                    .start_with_format(file, format_info.sample_rate, fmt.into())
+                                    .is_ok()
+                                {
+                                    started += 1;
+                                }
+                            }
+                            host.notice(Notice {
+                                level: if started > 0 { "info" } else { "warn" },
+                                text: if started > 0 {
+                                    format!(
+                                        "Multitrack started ({started} tracks, {}) -> {}",
+                                        fmt.label(),
+                                        session_dir.display()
+                                    )
+                                } else {
+                                    "No connected inputs for multitrack recording.".into()
+                                },
+                            });
+                        }
+                        Command::StopMultitrackRecording => {
+                            if let Some(e) = &engine {
+                                let mut stopped = 0usize;
+                                let mut dropped = 0u64;
+                                for i in 0..e.inputs().len() {
+                                    if e.input_recorder(i).is_recording() {
+                                        if let Ok(stats) = e.input_recorder(i).stop() {
+                                            stopped += 1;
+                                            dropped += stats.frames_dropped;
+                                        }
+                                    }
+                                }
+                                let msg = if dropped > 0 {
+                                    format!("Multitrack stopped ({stopped} tracks, {dropped} frames dropped).")
+                                } else {
+                                    format!("Multitrack stopped ({stopped} tracks saved).")
+                                };
+                                host.notice(Notice {
+                                    level: "info",
+                                    text: msg,
+                                });
                             }
                         }
                         Command::SetDuck(i, duck) => {
@@ -1193,6 +1452,9 @@ fn device(
         fx: None,
         duck: None,
         master: None,
+        out_fx: None,
+        recording: false,
+        rec_frames: 0,
         muted: None,
     }
 }
@@ -1202,31 +1464,46 @@ fn snapshot(config: &Config, engine: Option<&Engine<CpalBackend>>) -> UiState {
         .inputs
         .iter()
         .enumerate()
-        .map(|(i, c)| UiDevice {
-            fx: Some(c.fx),
-            duck: Some(c.duck),
-            muted: Some(c.muted),
-            ..device(
-                &c.label,
-                &c.device,
-                engine.and_then(|e| e.inputs().get(i)),
-                None,
-            )
+        .map(|(i, c)| {
+            let rec = engine
+                .filter(|e| i < e.inputs().len())
+                .map(|e| e.input_recorder(i));
+            UiDevice {
+                fx: Some(c.fx),
+                duck: Some(c.duck),
+                muted: Some(c.muted),
+                recording: rec.is_some_and(|r| r.is_recording()),
+                rec_frames: rec.map_or(0, |r| r.frames_written()),
+                ..device(
+                    &c.label,
+                    &c.device,
+                    engine.and_then(|e| e.inputs().get(i)),
+                    None,
+                )
+            }
         })
         .collect();
     let outputs = config
         .outputs
         .iter()
         .enumerate()
-        .map(|(o, c)| UiDevice {
-            released: engine.is_some_and(|e| e.is_released(o)),
-            master: Some(c.master),
-            ..device(
-                &c.label,
-                &c.device,
-                engine.and_then(|e| e.outputs().get(o)),
-                Some(c.buffer_ms),
-            )
+        .map(|(o, c)| {
+            let rec = engine
+                .filter(|e| o < e.outputs().len())
+                .map(|e| e.output_recorder(o));
+            UiDevice {
+                released: engine.is_some_and(|e| e.is_released(o)),
+                master: Some(c.master),
+                out_fx: Some(c.fx),
+                recording: rec.is_some_and(|r| r.is_recording()),
+                rec_frames: rec.map_or(0, |r| r.frames_written()),
+                ..device(
+                    &c.label,
+                    &c.device,
+                    engine.and_then(|e| e.outputs().get(o)),
+                    Some(c.buffer_ms),
+                )
+            }
         })
         .collect();
     let lanes = (0..config.inputs.len())
@@ -1282,6 +1559,9 @@ mod tests {
             fx: None,
             duck: None,
             master: None,
+            out_fx: None,
+            recording: false,
+            rec_frames: 0,
             muted: None,
         }
     }
@@ -1440,6 +1720,7 @@ mod tests {
             buffer_ms: 30,
             master: Default::default(),
             release_secs: 30,
+            fx: Default::default(),
         });
         config.gains = vec![vec![Gain {
             db: -6.0,

@@ -4,7 +4,10 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use faderust_engine::{DuckSettings, FxSettings};
+use faderust_engine::{
+    DuckSettings, EqBand as EngineEqBand, FxSettings, OutputFxSettings,
+    RecordFormat as EngineRecordFormat, EQ_BANDS,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +45,19 @@ pub struct Fx {
     pub echo_ms: f32,
     pub echo_feedback: f32,
     pub echo_mix: f32,
+    pub comp: bool,
+    pub comp_threshold_db: f32,
+    pub comp_ratio: f32,
+    pub comp_attack_ms: f32,
+    pub comp_release_ms: f32,
+    pub comp_makeup_db: f32,
+    pub limiter: bool,
+    pub limiter_ceiling_db: f32,
+    pub reverb: bool,
+    pub reverb_room: f32,
+    pub reverb_damp: f32,
+    pub reverb_mix: f32,
+    pub pan: f32,
 }
 
 impl Default for Fx {
@@ -65,6 +81,19 @@ impl From<FxSettings> for Fx {
             echo_ms: s.echo_ms,
             echo_feedback: s.echo_feedback,
             echo_mix: s.echo_mix,
+            comp: s.comp,
+            comp_threshold_db: s.comp_threshold_db,
+            comp_ratio: s.comp_ratio,
+            comp_attack_ms: s.comp_attack_ms,
+            comp_release_ms: s.comp_release_ms,
+            comp_makeup_db: s.comp_makeup_db,
+            limiter: s.limiter,
+            limiter_ceiling_db: s.limiter_ceiling_db,
+            reverb: s.reverb,
+            reverb_room: s.reverb_room,
+            reverb_damp: s.reverb_damp,
+            reverb_mix: s.reverb_mix,
+            pan: s.pan,
         }
     }
 }
@@ -84,6 +113,89 @@ impl From<Fx> for FxSettings {
             echo_ms: f.echo_ms,
             echo_feedback: f.echo_feedback,
             echo_mix: f.echo_mix,
+            comp: f.comp,
+            comp_threshold_db: f.comp_threshold_db,
+            comp_ratio: f.comp_ratio,
+            comp_attack_ms: f.comp_attack_ms,
+            comp_release_ms: f.comp_release_ms,
+            comp_makeup_db: f.comp_makeup_db,
+            limiter: f.limiter,
+            limiter_ceiling_db: f.limiter_ceiling_db,
+            reverb: f.reverb,
+            reverb_room: f.reverb_room,
+            reverb_damp: f.reverb_damp,
+            reverb_mix: f.reverb_mix,
+            pan: f.pan,
+        }
+    }
+}
+
+/// One parametric EQ band of an output bus, see [`faderust_engine::EqBand`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EqBand {
+    pub freq_hz: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+impl From<EngineEqBand> for EqBand {
+    fn from(b: EngineEqBand) -> Self {
+        Self {
+            freq_hz: b.freq_hz,
+            gain_db: b.gain_db,
+            q: b.q,
+        }
+    }
+}
+
+impl From<EqBand> for EngineEqBand {
+    fn from(b: EqBand) -> Self {
+        Self {
+            freq_hz: b.freq_hz,
+            gain_db: b.gain_db,
+            q: b.q,
+        }
+    }
+}
+
+/// Output bus processing, see [`faderust_engine::OutputFxSettings`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OutputFx {
+    pub eq_enabled: bool,
+    pub eq: [EqBand; EQ_BANDS],
+    pub limiter: bool,
+    pub limiter_ceiling_db: f32,
+    pub delay_ms: f32,
+}
+
+impl Default for OutputFx {
+    fn default() -> Self {
+        OutputFxSettings::default().into()
+    }
+}
+
+impl From<OutputFxSettings> for OutputFx {
+    fn from(s: OutputFxSettings) -> Self {
+        Self {
+            eq_enabled: s.eq_enabled,
+            eq: s.eq.map(Into::into),
+            limiter: s.limiter,
+            limiter_ceiling_db: s.limiter_ceiling_db,
+            delay_ms: s.delay_ms,
+        }
+    }
+}
+
+impl From<OutputFx> for OutputFxSettings {
+    fn from(f: OutputFx) -> Self {
+        Self {
+            eq_enabled: f.eq_enabled,
+            eq: f.eq.map(Into::into),
+            limiter: f.limiter,
+            limiter_ceiling_db: f.limiter_ceiling_db,
+            delay_ms: f.delay_ms,
         }
     }
 }
@@ -154,6 +266,9 @@ pub struct OutputEntry {
     /// multipoint; 0 keeps it open.
     #[serde(default = "default_release_secs", alias = "releaseAfterS")]
     pub release_secs: u32,
+    /// Per-output processing: 6-band EQ, limiter, sync delay.
+    #[serde(default)]
+    pub fx: OutputFx,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -167,6 +282,69 @@ impl Default for Gain {
         Self {
             db: 0.0,
             muted: false,
+        }
+    }
+}
+
+/// Output file format for recordings, see [`faderust_engine::RecordFormat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecordFormat {
+    #[default]
+    WavF32,
+    WavI24,
+    WavI16,
+    AiffI16,
+    AiffI24,
+}
+
+impl RecordFormat {
+    pub const ALL: [RecordFormat; 5] = [
+        Self::WavF32,
+        Self::WavI24,
+        Self::WavI16,
+        Self::AiffI16,
+        Self::AiffI24,
+    ];
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::WavF32 | Self::WavI24 | Self::WavI16 => "wav",
+            Self::AiffI16 | Self::AiffI24 => "aiff",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WavF32 => "WAV 32-bit Float",
+            Self::WavI24 => "WAV 24-bit PCM",
+            Self::WavI16 => "WAV 16-bit PCM",
+            Self::AiffI16 => "AIFF 16-bit PCM",
+            Self::AiffI24 => "AIFF 24-bit PCM",
+        }
+    }
+}
+
+impl From<EngineRecordFormat> for RecordFormat {
+    fn from(f: EngineRecordFormat) -> Self {
+        match f {
+            EngineRecordFormat::WavF32 => Self::WavF32,
+            EngineRecordFormat::WavI24 => Self::WavI24,
+            EngineRecordFormat::WavI16 => Self::WavI16,
+            EngineRecordFormat::AiffI16 => Self::AiffI16,
+            EngineRecordFormat::AiffI24 => Self::AiffI24,
+        }
+    }
+}
+
+impl From<RecordFormat> for EngineRecordFormat {
+    fn from(f: RecordFormat) -> Self {
+        match f {
+            RecordFormat::WavF32 => Self::WavF32,
+            RecordFormat::WavI24 => Self::WavI24,
+            RecordFormat::WavI16 => Self::WavI16,
+            RecordFormat::AiffI16 => Self::AiffI16,
+            RecordFormat::AiffI24 => Self::AiffI24,
         }
     }
 }
@@ -192,6 +370,12 @@ pub struct Config {
     /// Sounds of the soundboard, see [`faderust_engine::soundboard`].
     #[serde(default)]
     pub sounds: Vec<Sound>,
+    /// Default directory for recordings (empty = ask every time / default).
+    #[serde(default)]
+    pub record_dir: String,
+    /// File format used for new output & multitrack recordings.
+    #[serde(default)]
+    pub record_format: RecordFormat,
 }
 
 /// One button of the soundboard.
@@ -247,6 +431,7 @@ impl Config {
                 .buffer_ms
                 .clamp(*BUFFER_RANGE.start(), *BUFFER_RANGE.end());
             o.release_secs = o.release_secs.min(3600);
+            o.fx = OutputFxSettings::from(o.fx).sanitized().into();
         }
         self
     }
@@ -357,6 +542,7 @@ mod tests {
                     buffer_ms: 30,
                     master: Default::default(),
                     release_secs: 30,
+                    fx: OutputFx::default(),
                 },
                 OutputEntry {
                     label: "Kopfhörer".into(),
@@ -364,6 +550,7 @@ mod tests {
                     buffer_ms: 80,
                     master: Default::default(),
                     release_secs: 30,
+                    fx: OutputFx::default(),
                 },
             ],
             gains: vec![],
@@ -371,6 +558,8 @@ mod tests {
             usb_cable: false,
             usb_cables: 1,
             sounds: Vec::new(),
+            record_dir: String::new(),
+            record_format: RecordFormat::default(),
         }
         .normalized()
     }
@@ -399,6 +588,20 @@ mod tests {
         };
         c.inputs[0].fx.gate = true;
         c.inputs[0].fx.low_cut_hz = 80.0;
+        c.inputs[0].fx.comp = true;
+        c.inputs[0].fx.comp_threshold_db = -18.0;
+        c.inputs[0].fx.comp_ratio = 6.0;
+        c.inputs[0].fx.limiter = true;
+        c.inputs[0].fx.limiter_ceiling_db = -0.5;
+        c.inputs[0].fx.reverb = true;
+        c.inputs[0].fx.reverb_room = 0.7;
+        c.inputs[0].fx.pan = -0.25;
+        c.outputs[0].fx.eq_enabled = true;
+        c.outputs[0].fx.eq[2].gain_db = 3.5;
+        c.outputs[0].fx.limiter = true;
+        c.outputs[0].fx.delay_ms = 42.0;
+        c.record_dir = "C:\\Recordings".into();
+        c.record_format = RecordFormat::AiffI24;
         c.save_preset("Abend");
         c.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), Some(c));

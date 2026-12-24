@@ -117,6 +117,7 @@ pub struct InputNode {
     link: DuckLink,
     ducker: Ducker,
     sample_rate: f32,
+    recorder: Option<Recorder>,
     queues: Queues<InputCommand>,
 }
 
@@ -139,10 +140,17 @@ impl InputNode {
                 link,
                 ducker: Ducker::new(),
                 sample_rate: sample_rate.max(1) as f32,
+                recorder: None,
                 queues,
             },
             handle,
         )
+    }
+
+    /// Attaches a real-time-safe stereo recorder tap for this input (post-FX).
+    pub fn with_recorder(mut self, recorder: Recorder) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     fn apply_commands(&mut self) {
@@ -200,6 +208,10 @@ impl InputNode {
                 }
             }
             done += frames;
+
+            if let Some(recorder) = &self.recorder {
+                recorder.push_stereo(block);
+            }
 
             for (producer, stats) in self.lanes.iter_mut().flatten() {
                 let writable = (producer.slots() / BUS_CHANNELS).min(frames);

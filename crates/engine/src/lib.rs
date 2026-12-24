@@ -32,7 +32,7 @@ pub use fx::{FxSettings, InputFx};
 pub use matrix::MixMatrix;
 pub use meter::PeakMeter;
 pub use output_fx::{EqBand, OutputFx, OutputFxChain, OutputFxSettings, EQ_BANDS};
-pub use recorder::{Recorder, RecorderError, RecorderStats};
+pub use recorder::{RecordFormat, Recorder, RecorderError, RecorderStats};
 
 /// Crate version, exposed for the app's about screen and logs.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
