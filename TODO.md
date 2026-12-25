@@ -10,8 +10,11 @@
 - [x] Multitrack per-input recording (post-FX) and extra export formats (WAV 32f/24/16, AIFF 16/24)
 - [x] English-only UI (`lang.rs`, `i18n.rs`, `dialogs.rs`, `main.rs`, `files.rs`, `audio.rs`)
 - [x] Stage 2 Audio Quality: `Biquad` `f64`, optional HQ Drift Resampling (256-tap Sinc, default OFF), Windows WASAPI Exclusive output with Option A Shared Mode fallback, and hardened zero-glitch hot-plug / sleep-wake reconnect
+- [x] Per-App Auto-Routing Rules (`group:<id>` multi-app capture, exe/pattern/active-game matchers, auto-park to 1 quiet cable) & Scene Profiles (`Include FX` default ON, auto-switch triggers with fallback to `default_scene`)
+- [x] Inline `COMP` / `LIM` mini rotary controls on Desk output strips with right-click/double-click reset (`crates/gui/src/widgets.rs`, `main.rs`, `dialogs.rs`)
 
 ## Open / Next Steps
+- [ ] Manual Windows hardware verification for Auto-Routing & Scenes (Quick Setup Voice/Music/Game, concurrent multi-app mixing, Alt-Tab sticky game tracking, auto-switch & fallback)
 - [ ] Manual Windows hardware verification for Stage 2: Exclusive toggle on USB DAC, fallback warning when device is locked/Bluetooth, USB unplug/replug, and Sleep/Wake recovery
 - [ ] Add UI setting to pick a persistent default `record_dir` folder (currently asks every time unless set in `config.toml`)
 - [ ] Optional: per-output EQ presets (Flat, Bass Boost, Voice, Late Night)

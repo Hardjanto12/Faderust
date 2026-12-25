@@ -78,7 +78,7 @@ const TRUSTED_AFTER: Duration = Duration::from_secs(5);
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
 /// Frames of silence handed on when Windows reports a silent packet.
-const SILENCE_FRAMES: usize = 2048;
+pub(crate) const SILENCE_FRAMES: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureError(pub String);
@@ -156,7 +156,7 @@ pub fn programs() -> Result<Vec<AppAudio>, CaptureError> {
 }
 
 /// Running processes as `(pid, parent, exe)`, reused for a moment.
-fn processes() -> Result<Vec<(u32, u32, String)>, CaptureError> {
+pub(crate) fn processes() -> Result<Vec<(u32, u32, String)>, CaptureError> {
     type Snapshot = (Instant, Vec<(u32, u32, String)>);
     static CACHE: Mutex<Option<Snapshot>> = Mutex::new(None);
     if let Ok(cache) = CACHE.lock() {
@@ -350,13 +350,13 @@ struct Recorder {
     _com: Com,
 }
 
-struct Source {
-    pid: u32,
+pub(crate) struct Source {
+    pub(crate) pid: u32,
     /// Signalled when the process ends; `None` if it could not be opened.
     process: Option<HANDLE>,
-    client: IAudioClient,
+    pub(crate) client: IAudioClient,
     capture: IAudioCaptureClient,
-    event: HANDLE,
+    pub(crate) event: HANDLE,
 }
 
 impl Recorder {
@@ -453,7 +453,7 @@ fn new_roots(roots: &[u32], sources: &[Source]) -> Vec<u32> {
 }
 
 impl Source {
-    fn new(pid: u32) -> Result<Self, CaptureError> {
+    pub(crate) fn new(pid: u32) -> Result<Self, CaptureError> {
         let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok();
         let client = match activate(pid) {
             Ok(c) => c,
@@ -519,12 +519,16 @@ impl Source {
     }
 
     /// Whether the recorded process has ended.
-    fn ended(&self) -> bool {
+    pub(crate) fn ended(&self) -> bool {
         self.process
             .is_some_and(|p| unsafe { WaitForSingleObject(p, 0) } == WAIT_OBJECT_0)
     }
 
-    fn drain(&self, data: &mut dyn FnMut(&[f32]), silence: &[f32]) -> windows::core::Result<()> {
+    pub(crate) fn drain(
+        &self,
+        data: &mut dyn FnMut(&[f32]),
+        silence: &[f32],
+    ) -> windows::core::Result<()> {
         let channels = CHANNELS as usize;
         while unsafe { self.capture.GetNextPacketSize() }? > 0 {
             let mut buffer = std::ptr::null_mut();

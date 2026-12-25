@@ -81,9 +81,12 @@ impl AppRouter for WasapiRouter {
         let policy = Policy::new().ok();
         Ok(group_sessions(found.into_iter().filter_map(
             |(pid, volume, muted)| {
+                let path = exe_path(pid)?;
+                let exe = path.rsplit('\\').next()?.to_string();
                 Some(Session {
                     pid,
-                    exe: exe_name(pid)?,
+                    exe,
+                    path: Some(path),
                     device: policy.as_ref().and_then(|p| p.get(pid)),
                     volume,
                     muted,
@@ -356,11 +359,6 @@ pub(crate) fn exe_path(pid: u32) -> Option<String> {
     }
     found.ok()?;
     Some(String::from_utf16_lossy(&buf[..len as usize]))
-}
-
-/// File name of the process's executable, e.g. `spotify.exe`.
-fn exe_name(pid: u32) -> Option<String> {
-    exe_path(pid)?.rsplit('\\').next().map(str::to_string)
 }
 
 // The policy factory names devices by their interface path, not the plain

@@ -18,7 +18,11 @@ const CONVERT_FRAMES: usize = 1024;
 /// program plays audio (Windows only).
 pub const PROGRAM_PREFIX: &str = "app:";
 
-/// A device stream, or on Windows a program recording or exclusive output.
+/// Ids of multi-app routing groups: `group:` and the group slug, e.g.
+/// `group:voice`, `group:music`, `group:game` (Windows only).
+pub const GROUP_PREFIX: &str = "group:";
+
+/// A device stream, or on Windows a program recording, group capture, or exclusive output.
 pub enum CpalStream {
     Device(Stream),
     #[cfg(windows)]
@@ -29,6 +33,8 @@ pub enum CpalStream {
     Net(crate::net::NetStream),
     #[cfg(windows)]
     Program(crate::apps::capture::ProgramCapture),
+    #[cfg(windows)]
+    Group(crate::apps::group::GroupCapture),
 }
 
 #[cfg(windows)]
@@ -147,7 +153,7 @@ impl AudioBackend for CpalBackend {
             });
         }
         #[cfg(windows)]
-        if id.starts_with(PROGRAM_PREFIX) {
+        if id.starts_with(PROGRAM_PREFIX) || id.starts_with(GROUP_PREFIX) {
             return Ok(StreamFormat {
                 sample_rate: crate::apps::capture::SAMPLE_RATE,
                 channels: crate::apps::capture::CHANNELS,
@@ -194,6 +200,12 @@ impl AudioBackend for CpalBackend {
         if let Some(exe) = id.strip_prefix(PROGRAM_PREFIX) {
             return crate::apps::capture::open(exe, data, error)
                 .map(CpalStream::Program)
+                .map_err(|e| BackendError(e.0));
+        }
+        #[cfg(windows)]
+        if id.starts_with(GROUP_PREFIX) {
+            return crate::apps::group::GroupCapture::open(id, data, error)
+                .map(CpalStream::Group)
                 .map_err(|e| BackendError(e.0));
         }
         let device = self.device(id)?;

@@ -245,13 +245,90 @@ impl From<Duck> for DuckSettings {
     }
 }
 
-/// A named set of fader positions.
+fn default_true() -> bool {
+    true
+}
+
+/// How an auto-routing rule matches a running audio program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
+pub enum RuleMatch {
+    /// Exact executable name, case-insensitive (e.g. `discord.exe`).
+    Exe(String),
+    /// Simple wildcard (`*`) or substring match against exe name or full path (e.g. `*steamapps*`).
+    Pattern(String),
+    /// Automatically matches the currently active (or Alt-Tab sticky) fullscreen/library game.
+    ActiveGame,
+}
+
+impl RuleMatch {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Exe(_) => "EXE",
+            Self::Pattern(_) => "PATH",
+            Self::ActiveGame => "ACTIVE GAME",
+        }
+    }
+
+    pub fn display_value(&self) -> String {
+        match self {
+            Self::Exe(v) | Self::Pattern(v) => v.clone(),
+            Self::ActiveGame => "Fullscreen / Game Library".into(),
+        }
+    }
+}
+
+/// Rule routing matching programs into a virtual category strip (`group:<id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingRule {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub matcher: RuleMatch,
+    /// Target group input device id, e.g. `group:voice`, `group:music`, `group:game`.
+    pub target_group: String,
+}
+
+/// Condition that automatically activates a scene profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
+pub enum SceneTrigger {
+    /// Activates when this executable has an active audio session (case-insensitive).
+    Exe(String),
+    /// Activates while an active/sticky game is detected.
+    ActiveGame,
+}
+
+impl SceneTrigger {
+    pub fn badge(&self) -> String {
+        match self {
+            Self::Exe(exe) => format!("AUTO: {exe}"),
+            Self::ActiveGame => "AUTO: Active Game".into(),
+        }
+    }
+}
+
+/// A named scene / preset: fader positions, mutes, masters, optional FX, and auto-switch triggers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preset {
     pub name: String,
     /// `gains[input][output]`, like [`Config::gains`].
     pub gains: Vec<Vec<Gain>>,
+    #[serde(default)]
+    pub input_mutes: Vec<bool>,
+    #[serde(default)]
+    pub output_masters: Vec<Gain>,
+    /// When true, loading this scene also applies `input_fx` and `output_fx`.
+    #[serde(default)]
+    pub include_fx: bool,
+    #[serde(default)]
+    pub input_fx: Vec<Fx>,
+    #[serde(default)]
+    pub output_fx: Vec<OutputFx>,
+    #[serde(default)]
+    pub auto_triggers: Vec<SceneTrigger>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -396,6 +473,21 @@ pub struct Config {
     /// Use full 256-tap Sinc resampling for same-rate drift correction.
     #[serde(default)]
     pub hq_drift: bool,
+    /// Automatic per-app routing rules targeting `group:<id>` strips.
+    #[serde(default)]
+    pub routing_rules: Vec<RoutingRule>,
+    /// Auto-park matched apps onto a quiet Faderust Cable to avoid double audio.
+    #[serde(default = "default_true")]
+    pub auto_park_routed: bool,
+    /// Currently active scene/preset name, if any.
+    #[serde(default)]
+    pub active_scene: Option<String>,
+    /// Scene to return to when an auto-switched trigger exits.
+    #[serde(default)]
+    pub default_scene: Option<String>,
+    /// Automatically switch scenes based on `Preset::auto_triggers`.
+    #[serde(default)]
+    pub auto_switch_scenes: bool,
 }
 
 /// One button of the soundboard.
@@ -480,23 +572,67 @@ impl Config {
 
     /// Stores the current faders as preset `name`, replacing one of that name.
     pub fn save_preset(&mut self, name: &str) {
+        self.save_scene(name, true, Vec::new());
+    }
+
+    /// Stores the current mixer state as a named scene profile.
+    pub fn save_scene(&mut self, name: &str, include_fx: bool, auto_triggers: Vec<SceneTrigger>) {
         let preset = Preset {
             name: name.to_string(),
             gains: self.gains.clone(),
+            input_mutes: self.inputs.iter().map(|i| i.muted).collect(),
+            output_masters: self.outputs.iter().map(|o| o.master).collect(),
+            include_fx,
+            input_fx: if include_fx {
+                self.inputs.iter().map(|i| i.fx).collect()
+            } else {
+                Vec::new()
+            },
+            output_fx: if include_fx {
+                self.outputs.iter().map(|o| o.fx).collect()
+            } else {
+                Vec::new()
+            },
+            auto_triggers,
         };
         match self.presets.iter_mut().find(|p| p.name == name) {
             Some(p) => *p = preset,
             None => self.presets.push(preset),
         }
+        self.active_scene = Some(name.to_string());
     }
 
-    /// Sets the faders from preset `name`. False if there is none.
+    /// Sets the faders (and mutes, masters, optional FX) from scene/preset `name`.
+    /// Returns false if there is no scene with that name.
     pub fn load_preset(&mut self, name: &str) -> bool {
-        let Some(p) = self.presets.iter().find(|p| p.name == name) else {
+        let Some(p) = self.presets.iter().find(|p| p.name == name).cloned() else {
             return false;
         };
-        self.gains = p.gains.clone();
+        self.gains = p.gains;
         fit_gains(&mut self.gains, self.inputs.len(), self.outputs.len());
+        for (i, muted) in p.input_mutes.iter().enumerate() {
+            if let Some(input) = self.inputs.get_mut(i) {
+                input.muted = *muted;
+            }
+        }
+        for (o, master) in p.output_masters.iter().enumerate() {
+            if let Some(output) = self.outputs.get_mut(o) {
+                output.master = *master;
+            }
+        }
+        if p.include_fx {
+            for (i, fx) in p.input_fx.iter().enumerate() {
+                if let Some(input) = self.inputs.get_mut(i) {
+                    input.fx = FxSettings::from(*fx).sanitized().into();
+                }
+            }
+            for (o, fx) in p.output_fx.iter().enumerate() {
+                if let Some(output) = self.outputs.get_mut(o) {
+                    output.fx = OutputFxSettings::from(*fx).sanitized().into();
+                }
+            }
+        }
+        self.active_scene = Some(name.to_string());
         true
     }
 
@@ -510,6 +646,12 @@ impl Config {
 
     pub fn delete_preset(&mut self, name: &str) {
         self.presets.retain(|p| p.name != name);
+        if self.active_scene.as_deref() == Some(name) {
+            self.active_scene = None;
+        }
+        if self.default_scene.as_deref() == Some(name) {
+            self.default_scene = None;
+        }
     }
 
     pub fn load(path: &Path) -> io::Result<Option<Self>> {
@@ -583,6 +725,11 @@ mod tests {
             record_dir: String::new(),
             record_format: RecordFormat::default(),
             hq_drift: false,
+            routing_rules: Vec::new(),
+            auto_park_routed: true,
+            active_scene: None,
+            default_scene: None,
+            auto_switch_scenes: false,
         }
         .normalized()
     }
@@ -781,5 +928,46 @@ mod tests {
         c.duck_after_remove(1);
         assert_eq!(c.inputs[0].duck.trigger, None);
         assert_eq!(c.inputs[1].duck.trigger, Some(1));
+    }
+
+    #[test]
+    fn routing_rules_and_scenes_round_trip_and_load_legacy() {
+        // Legacy preset TOML without scene fields loads cleanly.
+        let legacy: Config = toml::from_str(
+            "[[inputs]]\nlabel = \"Mic\"\ndevice = \"x\"\n[[presets]]\nname = \"Old\"\ngains = [[{ db = -3.0, muted = false }]]\n",
+        )
+        .unwrap();
+        assert!(legacy.routing_rules.is_empty());
+        assert!(legacy.auto_park_routed);
+        assert!(!legacy.auto_switch_scenes);
+        assert_eq!(legacy.presets[0].name, "Old");
+        assert!(!legacy.presets[0].include_fx);
+        assert!(legacy.presets[0].auto_triggers.is_empty());
+
+        let mut c = sample();
+        c.routing_rules.push(RoutingRule {
+            id: "r1".into(),
+            enabled: true,
+            matcher: RuleMatch::Exe("discord.exe".into()),
+            target_group: "group:voice".into(),
+        });
+        c.routing_rules.push(RoutingRule {
+            id: "r2".into(),
+            enabled: true,
+            matcher: RuleMatch::ActiveGame,
+            target_group: "group:game".into(),
+        });
+        c.save_scene("Gaming", true, vec![SceneTrigger::ActiveGame]);
+        c.auto_switch_scenes = true;
+        c.default_scene = Some("Gaming".into());
+
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.routing_rules, c.routing_rules);
+        assert_eq!(back.active_scene.as_deref(), Some("Gaming"));
+        assert_eq!(back.default_scene.as_deref(), Some("Gaming"));
+        assert!(back.auto_switch_scenes);
+        assert!(back.presets[0].include_fx);
+        assert_eq!(back.presets[0].auto_triggers, vec![SceneTrigger::ActiveGame]);
     }
 }

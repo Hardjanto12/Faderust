@@ -626,7 +626,7 @@ fn restyle(look: Look, status: button::Status, mut st: button::Style) -> button:
     st
 }
 
-fn control_border() -> Color {
+pub fn control_border() -> Color {
     if is_opencode() {
         // Meets WCAG 1.4.11 (3:1 non-text contrast) on OpenCode card/panel surfaces.
         if text_color().r > 0.5 {

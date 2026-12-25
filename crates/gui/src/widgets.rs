@@ -103,13 +103,16 @@ impl canvas::Program<Message> for Sparkline {
     }
 }
 
-/// Dragging state of a knob: where it was grabbed and the value then.
+/// Dragging state of a knob: where it was grabbed, the value then, and last
+/// left-click timestamp for double-click reset.
 #[derive(Default)]
 pub struct KnobState {
     drag: Option<(f32, f32)>,
+    last_click: Option<std::time::Instant>,
 }
 
-/// A rotary knob with a ring of LEDs. Drag up or down, or use the wheel.
+/// A rotary knob with a ring of LEDs. Drag up or down, use the wheel, or
+/// right-click / double-click to reset (when `on_reset` is set).
 pub struct Knob<'a> {
     pub value: f32,
     pub min: f32,
@@ -118,11 +121,17 @@ pub struct Knob<'a> {
     /// When false, the LED ring and pointer stay unlit so a bypassed
     /// control (e.g. a limiter at 0.0 dB) does not look engaged.
     pub active: bool,
+    /// Compact 11-LED layout for 40–44 px strip mini-controls.
+    pub compact: bool,
+    /// Optional message sent on right-click or double-click reset.
+    pub on_reset: Option<Message>,
     pub on_change: Box<dyn Fn(f32) -> Message + 'a>,
 }
 
 /// Number of LEDs in the ring, spread over 270 degrees.
 const LEDS: usize = 17;
+const COMPACT_LEDS: usize = 11;
+const DOUBLE_CLICK_MS: u64 = 320;
 
 impl Knob<'_> {
     fn frac(&self) -> f32 {
@@ -153,7 +162,25 @@ impl canvas::Program<Message> for Knob<'_> {
         use iced::Event::Mouse;
         let range = self.max - self.min;
         match event {
+            Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) if cursor.is_over(bounds) => {
+                if let Some(msg) = self.on_reset.clone() {
+                    return Some(canvas::Action::publish(msg).and_capture());
+                }
+                None
+            }
             Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if cursor.is_over(bounds) => {
+                let now = std::time::Instant::now();
+                if let Some(last) = state.last_click {
+                    if now.duration_since(last) <= std::time::Duration::from_millis(DOUBLE_CLICK_MS)
+                    {
+                        state.last_click = None;
+                        state.drag = None;
+                        if let Some(msg) = self.on_reset.clone() {
+                            return Some(canvas::Action::publish(msg).and_capture());
+                        }
+                    }
+                }
+                state.last_click = Some(now);
                 let y = cursor.position()?.y;
                 state.drag = Some((y, self.value));
                 Some(canvas::Action::capture())
@@ -205,13 +232,18 @@ impl canvas::Program<Message> for Knob<'_> {
         let lit_color = part(Part::Knob).unwrap_or_else(accent_light);
         let flat_tui = is_opencode();
         let off = mix(well(), border(), if flat_tui { 0.7 } else { 0.55 });
-        let lit_n = (frac * (LEDS - 1) as f32 + 0.0001).floor() as usize;
-        for j in 0..LEDS {
-            let t = j as f32 / (LEDS - 1) as f32;
+        let led_count = if self.compact { COMPACT_LEDS } else { LEDS };
+        let lit_n = (frac * (led_count - 1) as f32 + 0.0001).floor() as usize;
+        for j in 0..led_count {
+            let t = j as f32 / (led_count - 1) as f32;
             let a = (-135.0 + 270.0 * t).to_radians();
             let at = Point::new(c.x + a.sin() * ring, c.y - a.cos() * ring);
             let lit = self.active && j <= lit_n;
-            let r = (s * 0.05).max(1.5);
+            let r = if self.compact {
+                (s * 0.042).max(1.2)
+            } else {
+                (s * 0.05).max(1.5)
+            };
             if lit && !flat_tui {
                 let tip = if j == lit_n { 0.35 } else { 0.14 };
                 f.fill(
@@ -298,8 +330,16 @@ impl canvas::Program<Message> for Knob<'_> {
             } else {
                 muted_color()
             },
-            size: iced::Pixels((s * 0.17).max(9.0)),
-            font: if flat_tui { MONO } else { iced::Font::DEFAULT },
+            size: iced::Pixels(if self.compact {
+                (s * 0.21).max(8.5)
+            } else {
+                (s * 0.17).max(9.0)
+            }),
+            font: if flat_tui || self.compact {
+                MONO
+            } else {
+                iced::Font::DEFAULT
+            },
             align_x: iced::alignment::Horizontal::Center.into(),
             align_y: iced::alignment::Vertical::Center,
             ..canvas::Text::default()

@@ -388,34 +388,80 @@ pub fn edit_presets(state: &AppState, f: impl FnOnce(&mut Config) -> bool) -> Re
     Ok(changed)
 }
 
-pub fn save_preset(name: String, state: &AppState) -> Result<(), String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(faderust_engine::lang::tr(
-            "Das Preset braucht einen Namen",
-            "The preset needs a name",
-        ));
+    /// Loads the configured routing rules, auto-park flag, and saves immediately.
+    pub fn save_routing_rules(
+        rules: Vec<crate::config::RoutingRule>,
+        auto_park_routed: bool,
+        state: &AppState,
+    ) -> Result<(), String> {
+        edit_presets(state, |c| {
+            c.routing_rules = rules;
+            c.auto_park_routed = auto_park_routed;
+            true
+        })
+        .map(drop)
     }
-    edit_presets(state, |c| {
-        c.save_preset(name);
-        true
-    })
-    .map(drop)
-}
 
-pub fn load_preset(name: String, state: &AppState) -> Result<(), String> {
-    apply_preset(state, &name)
-}
-
-pub fn apply_preset(state: &AppState, name: &str) -> Result<(), String> {
-    if !edit_presets(state, |c| c.load_preset(name))? {
-        return Err(format!(
-            "{} {name}",
-            faderust_engine::lang::tr("Preset gibt es nicht:", "Preset does not exist:")
-        ));
+    /// Creates starter Voice/Music/Game group strips and default auto-routing rules.
+    pub fn quick_setup_auto_routing(state: &AppState) -> Result<bool, String> {
+        let changed = edit_presets(state, crate::router::apply_starter_setup)?;
+        if changed {
+            send(state, Command::Reconfigure)?;
+        }
+        Ok(changed)
     }
-    send(state, Command::ApplyGains)
-}
+
+    /// Enables or disables automatic scene switching and updates the fallback scene.
+    pub fn set_scene_auto_switch(
+        enabled: bool,
+        default_scene: Option<String>,
+        state: &AppState,
+    ) -> Result<(), String> {
+        edit_presets(state, |c| {
+            c.auto_switch_scenes = enabled;
+            c.default_scene = default_scene.filter(|s| !s.trim().is_empty());
+            true
+        })
+        .map(drop)
+    }
+
+    pub fn save_scene(
+        name: String,
+        include_fx: bool,
+        auto_triggers: Vec<crate::config::SceneTrigger>,
+        state: &AppState,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(faderust_engine::lang::tr(
+                "Das Preset braucht einen Namen",
+                "The scene needs a name",
+            ));
+        }
+        edit_presets(state, |c| {
+            c.save_scene(name, include_fx, auto_triggers);
+            true
+        })
+        .map(drop)
+    }
+
+    pub fn save_preset(name: String, state: &AppState) -> Result<(), String> {
+        save_scene(name, true, Vec::new(), state)
+    }
+
+    pub fn load_preset(name: String, state: &AppState) -> Result<(), String> {
+        apply_preset(state, &name)
+    }
+
+    pub fn apply_preset(state: &AppState, name: &str) -> Result<(), String> {
+        if !edit_presets(state, |c| c.load_preset(name))? {
+            return Err(format!(
+                "{} {name}",
+                faderust_engine::lang::tr("Preset gibt es nicht:", "Preset does not exist:")
+            ));
+        }
+        send(state, Command::ApplyScene)
+    }
 
 /// The preset as JSON text for a file, or an error if there is none.
 pub fn export_preset(name: &str, state: &AppState) -> Result<String, String> {
@@ -508,6 +554,11 @@ pub fn initial_config() -> Config {
         record_dir: String::new(),
         record_format: Default::default(),
         hq_drift: false,
+        routing_rules: Vec::new(),
+        auto_park_routed: true,
+        active_scene: None,
+        default_scene: None,
+        auto_switch_scenes: false,
     }
     .normalized()
 }
@@ -739,6 +790,11 @@ mod tests {
             record_dir: String::new(),
             record_format: Default::default(),
             hq_drift: false,
+            routing_rules: Vec::new(),
+            auto_park_routed: true,
+            active_scene: None,
+            default_scene: None,
+            auto_switch_scenes: false,
         }
         .normalized()
     }
@@ -778,7 +834,7 @@ mod tests {
 
         apply_preset(&state, "Spielen").unwrap();
         assert_eq!(state.config.lock().unwrap().gains[0][0].db, -6.0);
-        assert!(matches!(rx.try_recv(), Ok(Command::ApplyGains)));
+        assert!(matches!(rx.try_recv(), Ok(Command::ApplyScene)));
         // Written to disk right away, presets included.
         let saved = Config::load(&path).unwrap().unwrap();
         assert_eq!(saved.presets.len(), 1);

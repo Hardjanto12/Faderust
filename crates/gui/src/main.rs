@@ -139,6 +139,8 @@ pub struct Strip {
     pub recording: bool,
     /// Frames written in the current per-input recording.
     pub rec_frames: u64,
+    /// Active app names currently routed into this `group:*` strip.
+    pub routed_apps: Vec<String>,
 }
 
 pub struct Out {
@@ -207,6 +209,7 @@ impl Strip {
             anchor: None,
             recording: false,
             rec_frames: 0,
+            routed_apps: Vec::new(),
         }
     }
 }
@@ -457,6 +460,18 @@ pub struct App {
     pub sounds: Vec<faderust_core::config::Sound>,
     sound_cache: std::collections::HashMap<String, Arc<faderust_core::soundboard::Sample>>,
     pub new_preset: String,
+    pub active_scene: Option<String>,
+    /// 0 = Running Apps, 1 = Auto-Routing Rules.
+    pub apps_tab: u8,
+    /// New auto-routing rule draft: 0 = Exe, 1 = Pattern, 2 = ActiveGame.
+    pub rule_kind: u8,
+    pub rule_value: String,
+    pub rule_target: String,
+    /// New scene draft options.
+    pub scene_include_fx: bool,
+    /// 0 = None, 1 = ActiveGame, 2 = Exe.
+    pub scene_trigger_kind: u8,
+    pub scene_trigger_exe: String,
     /// Search text and "only switched on" of the programs window.
     pub apps_filter: String,
     /// The strip being dragged to another place.
@@ -572,6 +587,7 @@ pub enum Edit {
     OutComp(usize, f32),
     OutLimiter(usize, bool),
     OutLimiterCeiling(usize, f32),
+    OutLimiterReset(usize),
     OutDelayMs(usize, f32),
     OutFxReset(usize),
     /// Which input lowers this one (none = off).
@@ -690,6 +706,20 @@ pub enum Edit {
     ExportPreset(String),
     ImportPreset,
     DeletePreset(String),
+    AppsTab(u8),
+    RuleKind(u8),
+    RuleValue(String),
+    RuleTarget(String),
+    AddRule,
+    ToggleRule(usize, bool),
+    RemoveRule(usize),
+    AutoParkRouted(bool),
+    QuickSetupRouting,
+    SceneIncludeFx(bool),
+    SceneTriggerKind(u8),
+    SceneTriggerExe(String),
+    SceneAutoSwitch(bool),
+    DefaultScene(Option<String>),
     Soundboard(bool),
     SoundPlay(usize),
     SoundStop,
@@ -1970,6 +2000,14 @@ impl App {
             sounds: vec![],
             sound_cache: Default::default(),
             new_preset: String::new(),
+            active_scene: None,
+            apps_tab: 0,
+            rule_kind: 0,
+            rule_value: String::new(),
+            rule_target: "group:voice".into(),
+            scene_include_fx: true,
+            scene_trigger_kind: 0,
+            scene_trigger_exe: String::new(),
             apps_filter: String::new(),
             drag: None,
             apps_only_on: false,
@@ -2101,6 +2139,7 @@ impl App {
         let now = Instant::now();
         let secs = hide_secs(self.hide_after);
         let closed_only = hide_closed(self.hide_after);
+        self.active_scene = snap.active_scene.clone();
         let startup = now.duration_since(self.started) < Duration::from_secs(4);
         while self.strips.len() < snap.inputs.len() {
             self.strips.push(Strip {
@@ -2129,6 +2168,7 @@ impl App {
                 anchor: None,
                 recording: false,
                 rec_frames: 0,
+                routed_apps: Vec::new(),
             });
             self.fx.push(CoreFx::default().into());
             self.duck.push(Duck::default());
@@ -2161,6 +2201,9 @@ impl App {
             s.routes = row.iter().map(|g| !g.muted).collect();
             s.row = row;
             s.program = d.device.starts_with("app:");
+            if s.routed_apps != d.routed_apps {
+                s.routed_apps.clone_from(&d.routed_apps);
+            }
             if s.device != d.device {
                 s.device.clone_from(&d.device);
             }
@@ -3118,6 +3161,10 @@ impl App {
                     f.limiter = true;
                 }
             }),
+            Edit::OutLimiterReset(o) => self.set_out_fx(o, |f| {
+                f.limiter = false;
+                f.limiter_ceiling_db = 0.0;
+            }),
             Edit::OutDelayMs(o, v) => self.set_out_fx(o, |f| f.delay_ms = v),
             Edit::OutFxReset(o) => self.set_out_fx(o, |f| *f = CoreOutputFx::default()),
             Edit::Refresh => {
@@ -3710,10 +3757,134 @@ impl App {
             Edit::NewPreset(t) => self.new_preset = t,
             Edit::AppsFilter(t) => self.apps_filter = t,
             Edit::AppsOnlyOn(v) => self.apps_only_on = v,
+            Edit::AppsTab(tab) => self.apps_tab = tab,
+            Edit::RuleKind(k) => self.rule_kind = k,
+            Edit::RuleValue(v) => self.rule_value = v,
+            Edit::RuleTarget(t) => self.rule_target = t,
+            Edit::AddRule => {
+                let matcher = match self.rule_kind {
+                    0 => {
+                        let v = self.rule_value.trim();
+                        if v.is_empty() {
+                            return;
+                        }
+                        let exe = if v.to_ascii_lowercase().ends_with(".exe") {
+                            v.to_string()
+                        } else {
+                            format!("{v}.exe")
+                        };
+                        faderust_core::config::RuleMatch::Exe(exe)
+                    }
+                    1 => {
+                        let v = self.rule_value.trim();
+                        if v.is_empty() {
+                            return;
+                        }
+                        faderust_core::config::RuleMatch::Pattern(v.to_string())
+                    }
+                    _ => faderust_core::config::RuleMatch::ActiveGame,
+                };
+                let target_group =
+                    faderust_core::router::normalize_group_device(&self.rule_target);
+                let mut cfg = self.config();
+                let id = format!(
+                    "rule-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis())
+                );
+                cfg.routing_rules.push(faderust_core::config::RoutingRule {
+                    id,
+                    enabled: true,
+                    matcher,
+                    target_group,
+                });
+                let auto_park = cfg.auto_park_routed;
+                if let Err(e) =
+                    faderust_core::save_routing_rules(cfg.routing_rules, auto_park, &self.core)
+                {
+                    self.say("error", e);
+                } else {
+                    self.rule_value.clear();
+                }
+            }
+            Edit::ToggleRule(idx, enabled) => {
+                let mut cfg = self.config();
+                if let Some(rule) = cfg.routing_rules.get_mut(idx) {
+                    rule.enabled = enabled;
+                    let auto_park = cfg.auto_park_routed;
+                    if let Err(e) =
+                        faderust_core::save_routing_rules(cfg.routing_rules, auto_park, &self.core)
+                    {
+                        self.say("error", e);
+                    }
+                }
+            }
+            Edit::RemoveRule(idx) => {
+                let mut cfg = self.config();
+                if idx < cfg.routing_rules.len() {
+                    cfg.routing_rules.remove(idx);
+                    let auto_park = cfg.auto_park_routed;
+                    if let Err(e) =
+                        faderust_core::save_routing_rules(cfg.routing_rules, auto_park, &self.core)
+                    {
+                        self.say("error", e);
+                    }
+                }
+            }
+            Edit::AutoParkRouted(on) => {
+                let cfg = self.config();
+                if let Err(e) =
+                    faderust_core::save_routing_rules(cfg.routing_rules, on, &self.core)
+                {
+                    self.say("error", e);
+                }
+            }
+            Edit::QuickSetupRouting => {
+                if let Err(e) = faderust_core::quick_setup_auto_routing(&self.core) {
+                    self.say("error", e);
+                }
+            }
+            Edit::SceneIncludeFx(on) => self.scene_include_fx = on,
+            Edit::SceneTriggerKind(k) => self.scene_trigger_kind = k,
+            Edit::SceneTriggerExe(v) => self.scene_trigger_exe = v,
+            Edit::SceneAutoSwitch(on) => {
+                let default_scene = self.config().default_scene;
+                if let Err(e) = faderust_core::set_scene_auto_switch(on, default_scene, &self.core)
+                {
+                    self.say("error", e);
+                }
+            }
+            Edit::DefaultScene(scene) => {
+                let on = self.config().auto_switch_scenes;
+                if let Err(e) = faderust_core::set_scene_auto_switch(on, scene, &self.core) {
+                    self.say("error", e);
+                }
+            }
             Edit::SavePreset => {
                 let name = std::mem::take(&mut self.new_preset);
-                match faderust_core::save_preset(name, &self.core) {
-                    Ok(()) => self.refresh_presets(),
+                let triggers = match self.scene_trigger_kind {
+                    1 => vec![faderust_core::config::SceneTrigger::ActiveGame],
+                    2 => {
+                        let exe = self.scene_trigger_exe.trim();
+                        if exe.is_empty() {
+                            vec![]
+                        } else {
+                            let exe = if exe.to_ascii_lowercase().ends_with(".exe") {
+                                exe.to_string()
+                            } else {
+                                format!("{exe}.exe")
+                            };
+                            vec![faderust_core::config::SceneTrigger::Exe(exe)]
+                        }
+                    }
+                    _ => vec![],
+                };
+                match faderust_core::save_scene(name, self.scene_include_fx, triggers, &self.core) {
+                    Ok(()) => {
+                        self.scene_trigger_exe.clear();
+                        self.refresh_presets();
+                    }
                     Err(e) => self.say("error", e),
                 }
             }
@@ -4439,6 +4610,20 @@ impl App {
         } else {
             Self::name_label(&s.label)
         });
+        if s.device.starts_with("group:") {
+            let sub = faderust_core::router::format_group_apps(&s.routed_apps);
+            let sub_color = if s.routed_apps.is_empty() {
+                muted_color()
+            } else {
+                signal()
+            };
+            col = col.push(
+                text(sub)
+                    .size(10)
+                    .font(style::MONO)
+                    .color(sub_color),
+            );
+        }
         if self.prefs.strip_history && full {
             col = col.push(
                 Canvas::new(widgets::Sparkline {
@@ -5195,6 +5380,95 @@ impl App {
         self.master_view(&self.outs[o], o)
     }
 
+    /// Inline COMP & LIM mini rotary knobs shown above the output fader.
+    fn master_dynamics(&self, o: usize) -> Element<'_, Message> {
+        let fx = if o == SAMPLE {
+            CoreOutputFx {
+                comp_amount: 3.0,
+                limiter: true,
+                limiter_ceiling_db: -1.5,
+                ..CoreOutputFx::default()
+            }
+        } else {
+            self.out_fx.get(o).copied().unwrap_or_default()
+        };
+        let slim = self.slim();
+        let sz = if slim { 40.0 } else { 44.0 };
+        let comp_active = fx.comp_amount > 0.0;
+        let lim_active = fx.limiter;
+
+        let comp_knob = Canvas::new(widgets::Knob {
+            value: fx.comp_amount,
+            min: 0.0,
+            max: 10.0,
+            step: 0.5,
+            active: comp_active,
+            compact: true,
+            on_reset: Some(Message::Edit(Edit::OutComp(o, 0.0))),
+            on_change: Box::new(move |v| Message::Edit(Edit::OutComp(o, (v * 10.0).round() / 10.0))),
+        })
+        .width(sz)
+        .height(sz);
+        let lim_knob = Canvas::new(widgets::Knob {
+            value: fx.limiter_ceiling_db,
+            min: -12.0,
+            max: 0.0,
+            step: 0.5,
+            active: lim_active,
+            compact: true,
+            on_reset: Some(Message::Edit(Edit::OutLimiterReset(o))),
+            on_change: Box::new(move |v| {
+                Message::Edit(Edit::OutLimiterCeiling(o, (v * 2.0).round() / 2.0))
+            }),
+        })
+        .width(sz)
+        .height(sz);
+
+        let comp_tip = if comp_active {
+            format!("Comp {:.1} — Right-click or double-click to reset", fx.comp_amount)
+        } else {
+            "Comp OFF (0–10 boosts quiet speech) — Drag or scroll".into()
+        };
+        let lim_tip = if lim_active {
+            format!(
+                "Limit {:.1} dB — Right-click or double-click to reset",
+                fx.limiter_ceiling_db
+            )
+        } else {
+            "Limit OFF — Drag or scroll below 0 dB to engage".into()
+        };
+
+        let comp_col = dialogs::tip(
+            column![
+                comp_knob,
+                text("COMP")
+                    .size(9)
+                    .font(MONO)
+                    .color(if comp_active { text_color() } else { muted_color() }),
+            ]
+            .spacing(1)
+            .align_x(Horizontal::Center),
+            comp_tip,
+        );
+        let lim_col = dialogs::tip(
+            column![
+                lim_knob,
+                text("LIM")
+                    .size(9)
+                    .font(MONO)
+                    .color(if lim_active { text_color() } else { muted_color() }),
+            ]
+            .spacing(1)
+            .align_x(Horizontal::Center),
+            lim_tip,
+        );
+
+        let knobs = row![comp_col, lim_col]
+            .spacing(if slim { 4 } else { 6 })
+            .align_y(Vertical::Center);
+        container(knobs).center_x(Length::Fill).into()
+    }
+
     /// An output strip; `o` is its index, or [`SAMPLE`] in the design preview.
     fn master_view<'a>(&'a self, m: &'a Out, o: usize) -> Element<'a, Message> {
         let fader = Canvas::new(Fader {
@@ -5262,6 +5536,11 @@ impl App {
                     Self::note(o, &m.note, m.note_on)
                 },
                 tag,
+                if self.is_mini() {
+                    Element::from(space().height(0))
+                } else {
+                    self.master_dynamics(o)
+                },
                 fader,
                 self.value_line(m.db, m.muted, false, self.slim(), false),
                 if is_opencode() && !self.is_mini() {
@@ -5878,9 +6157,15 @@ impl App {
                         .size(12)
                         .font(BOLD)
                         .color(text_color()),
-                    text(if s.program { "Program" } else { "Device" })
-                        .size(11)
-                        .color(muted_color()),
+                    text(if s.device.starts_with("group:") {
+                        faderust_core::router::format_group_apps(&s.routed_apps)
+                    } else if s.program {
+                        "Program".into()
+                    } else {
+                        "Device".into()
+                    })
+                    .size(11)
+                    .color(muted_color()),
                 ]
                 .spacing(1),
             )

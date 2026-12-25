@@ -8,7 +8,11 @@
 //! the program and Faderust.
 
 #[cfg(windows)]
+pub mod active_game;
+#[cfg(windows)]
 pub mod capture;
+#[cfg(windows)]
+pub mod group;
 #[cfg(windows)]
 pub mod icon;
 pub mod png;
@@ -39,6 +43,8 @@ impl RenderDevice {
 pub struct AppAudio {
     /// Executable file name, e.g. `spotify.exe`.
     pub exe: String,
+    /// Full executable path, if Windows allowed querying it.
+    pub path: Option<String>,
     /// Executable name without extension, for display.
     pub name: String,
     pub pids: Vec<u32>,
@@ -54,6 +60,7 @@ pub struct AppAudio {
 pub struct Session {
     pub pid: u32,
     pub exe: String,
+    pub path: Option<String>,
     pub device: Option<String>,
     pub volume: f32,
     pub muted: bool,
@@ -180,6 +187,9 @@ pub fn group_sessions(sessions: impl IntoIterator<Item = Session>) -> Vec<AppAud
                 if app.device.is_none() {
                     app.device = s.device;
                 }
+                if app.path.is_none() {
+                    app.path = s.path;
+                }
             }
             None => apps.push(AppAudio {
                 name: s
@@ -188,6 +198,7 @@ pub fn group_sessions(sessions: impl IntoIterator<Item = Session>) -> Vec<AppAud
                     .map_or(s.exe.as_str(), |(stem, _)| stem)
                     .to_string(),
                 exe: s.exe,
+                path: s.path,
                 pids: vec![s.pid],
                 device: s.device,
                 volume: s.volume,
@@ -266,6 +277,7 @@ mod tests {
         let session = |pid, exe: &str, device: Option<&str>| Session {
             pid,
             exe: exe.into(),
+            path: None,
             device: device.map(Into::into),
             volume: pid as f32 / 100.0,
             muted: false,

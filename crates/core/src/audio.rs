@@ -88,6 +88,8 @@ pub enum Command {
     SetDuck(usize, crate::config::Duck),
     /// The gains in the config changed as a whole (preset loaded).
     ApplyGains,
+    /// Full scene loaded: gains, mutes, masters, and optional input/output FX.
+    ApplyScene,
     Reconfigure,
     /// Releases an output by hand, or opens it again if it was released.
     ToggleRelease(usize),
@@ -111,6 +113,8 @@ pub struct UiState {
     pub outputs: Vec<UiDevice>,
     pub gains: Vec<Vec<crate::config::Gain>>,
     pub lanes: Vec<Vec<UiLane>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_scene: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -153,6 +157,9 @@ pub struct UiDevice {
     /// Inputs only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
+    /// Group inputs only: display names of apps currently routed into this strip.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub routed_apps: Vec<String>,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -244,6 +251,198 @@ fn build(config: &Config, skip: Option<&str>) -> Option<Engine<CpalBackend>> {
         engine.output_fx(o).set(out.fx.into());
     }
     Some(engine)
+}
+
+fn apply_scene(engine: &Engine<CpalBackend>, config: &Config) {
+    apply_gains(engine, config);
+    for (i, input) in config.inputs.iter().enumerate() {
+        if i < engine.inputs().len() {
+            engine.input_fx(i).set(input.fx.into());
+        }
+    }
+    for (o, out) in config.outputs.iter().enumerate() {
+        if o < engine.outputs().len() {
+            engine.output_fx(o).set(out.fx.into());
+        }
+    }
+}
+
+/// Runtime state for per-app auto-routing rules and scene auto-switching.
+#[derive(Default)]
+struct RouterRuntime {
+    routed_names: std::collections::HashMap<String, Vec<String>>,
+    #[cfg(windows)]
+    parked_pids: std::collections::HashSet<u32>,
+    #[cfg(windows)]
+    pending_scene: Option<(String, Instant)>,
+}
+
+impl RouterRuntime {
+    #[cfg(not(windows))]
+    fn tick(
+        &mut self,
+        _config: &Arc<Mutex<Config>>,
+        _path: &PathBuf,
+        _engine: Option<&Engine<CpalBackend>>,
+        _host: &Arc<dyn Host>,
+    ) {
+    }
+
+    #[cfg(windows)]
+    fn tick(
+        &mut self,
+        config: &Arc<Mutex<Config>>,
+        path: &PathBuf,
+        engine: Option<&Engine<CpalBackend>>,
+        host: &Arc<dyn Host>,
+    ) {
+        use faderust_engine::apps::{active_game, capture, group, wasapi::WasapiRouter, AppRouter};
+
+        let (rules, auto_park, auto_switch, default_scene, active_scene, explicit_apps, group_ids, input_devs, output_devs, presets) = {
+            let c = config.lock().unwrap_or_else(|e| e.into_inner());
+            if c.routing_rules.is_empty() && !c.auto_switch_scenes {
+                if !self.routed_names.is_empty() {
+                    for g in self.routed_names.keys() {
+                        group::update_targets(g, Vec::new());
+                    }
+                    self.routed_names.clear();
+                }
+                return;
+            }
+            let explicit_apps: Vec<String> = c
+                .inputs
+                .iter()
+                .filter_map(|i| i.device.strip_prefix("app:").map(str::to_string))
+                .collect();
+            let group_ids: Vec<String> = c
+                .inputs
+                .iter()
+                .filter(|i| i.device.starts_with("group:"))
+                .map(|i| i.device.to_ascii_lowercase())
+                .collect();
+            let input_devs: Vec<String> = c.inputs.iter().map(|i| i.device.to_lowercase()).collect();
+            let output_devs: Vec<String> = c.outputs.iter().map(|o| o.device.to_lowercase()).collect();
+            (
+                c.routing_rules.clone(),
+                c.auto_park_routed,
+                c.auto_switch_scenes,
+                c.default_scene.clone(),
+                c.active_scene.clone(),
+                explicit_apps,
+                group_ids,
+                input_devs,
+                output_devs,
+                c.presets.clone(),
+            )
+        };
+
+        let apps = capture::programs().unwrap_or_default();
+        let active_game_exe = active_game::detect(&apps);
+
+        // 1. Evaluate per-app auto-routing rules and push targets to GroupCapture.
+        let plan = crate::router::evaluate_rules(
+            &rules,
+            &apps,
+            active_game_exe.as_deref(),
+            &explicit_apps,
+        );
+
+        let mut next_names = std::collections::HashMap::new();
+        for g in &group_ids {
+            let matched = plan.groups.get(g);
+            let target_apps: Vec<(String, Vec<u32>)> = matched
+                .map(|list| list.iter().map(|m| (m.exe.clone(), m.pids.clone())).collect())
+                .unwrap_or_default();
+            group::update_targets_from_apps(g, &target_apps);
+            let names: Vec<String> = matched
+                .map(|list| list.iter().map(|m| m.name.clone()).collect())
+                .unwrap_or_default();
+            next_names.insert(g.clone(), names);
+        }
+        self.routed_names = next_names;
+
+        // 2. Auto-park newly matched PIDs onto a quiet Faderust Cable (once per PID).
+        if auto_park && !plan.park_pids.is_empty() {
+            let alive_pids: std::collections::HashSet<u32> =
+                apps.iter().flat_map(|a| a.pids.iter().copied()).collect();
+            self.parked_pids.retain(|p| alive_pids.contains(p));
+
+            let new_pids: Vec<u32> = plan
+                .park_pids
+                .iter()
+                .copied()
+                .filter(|p| !self.parked_pids.contains(p))
+                .collect();
+            if !new_pids.is_empty() {
+                let router = WasapiRouter::new();
+                if let Ok(render) = router.render_devices() {
+                    let quiet_cable = render.into_iter().find(|d| {
+                        if !d.is_virtual_cable() {
+                            return false;
+                        }
+                        let lower = d.name.to_lowercase();
+                        let tag = faderust_engine::apps::own_cable(&d.name);
+                        let in_used = tag.as_deref().is_some_and(|t| {
+                            input_devs.iter().any(|dev| dev.contains(t))
+                        });
+                        let out_used = output_devs.iter().any(|dev| lower.contains(dev) || dev.contains(&lower));
+                        !in_used && !out_used
+                    });
+                    if let Some(cable) = quiet_cable {
+                        if router.set_output(&new_pids, Some(&cable.id)).is_ok() {
+                            self.parked_pids.extend(new_pids);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Auto-switch scenes with a 2 s debounce.
+        if auto_switch {
+            let desired = crate::router::evaluate_scene_trigger(
+                &presets,
+                &apps,
+                active_game_exe.as_deref(),
+                default_scene.as_deref(),
+            );
+            match desired {
+                Some(name) if active_scene.as_deref() != Some(name.as_str()) => {
+                    let ready = match &self.pending_scene {
+                        Some((p, since)) if *p == name => since.elapsed() >= Duration::from_secs(2),
+                        _ => {
+                            self.pending_scene = Some((name.clone(), Instant::now()));
+                            false
+                        }
+                    };
+                    if ready {
+                        self.pending_scene = None;
+                        let saved = {
+                            let mut c = config.lock().unwrap_or_else(|e| e.into_inner());
+                            if c.load_preset(&name) {
+                                if let Some(e) = engine {
+                                    apply_scene(e, &c);
+                                }
+                                Some(c.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(c) = saved {
+                            let _ = c.save(path);
+                            host.notice(Notice {
+                                level: "info",
+                                text: format!("Scene → {name}"),
+                            });
+                            host.osd("Scene", &name, None);
+                        }
+                    }
+                }
+                _ => {
+                    self.pending_scene = None;
+                }
+            }
+        }
+    }
 }
 
 fn apply_gains(engine: &Engine<CpalBackend>, config: &Config) {
@@ -446,6 +645,7 @@ fn run(
     let mut visible = true;
     let mut dirty_since: Option<Instant> = None;
     let mut notices = Notices::default();
+    let mut router_rt = RouterRuntime::default();
     // The first connections after a (re)build are expected, not news.
     let mut quiet = true;
     // What commands did to the engine, reported with the next round of events.
@@ -486,6 +686,11 @@ fn run(
                         Command::ApplyGains => {
                             if let Some(e) = &engine {
                                 apply_gains(e, &config.lock().unwrap_or_else(|e| e.into_inner()));
+                            }
+                        }
+                        Command::ApplyScene => {
+                            if let Some(e) = &engine {
+                                apply_scene(e, &config.lock().unwrap_or_else(|e| e.into_inner()));
                             }
                         }
                         Command::SetFx(i, fx) => {
@@ -941,6 +1146,7 @@ fn run(
             }
             if maintained {
                 quiet = false;
+                router_rt.tick(&config, &path, engine.as_ref(), &host);
             }
         }
 
@@ -969,6 +1175,7 @@ fn run(
             let mut state = snapshot(
                 &config.lock().unwrap_or_else(|e| e.into_inner()),
                 engine.as_ref(),
+                &router_rt.routed_names,
             );
             level_delay.apply(&mut state);
             *last_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
@@ -1511,10 +1718,15 @@ fn device(
         recording: false,
         rec_frames: 0,
         muted: None,
+        routed_apps: Vec::new(),
     }
 }
 
-fn snapshot(config: &Config, engine: Option<&Engine<CpalBackend>>) -> UiState {
+fn snapshot(
+    config: &Config,
+    engine: Option<&Engine<CpalBackend>>,
+    routed_names: &std::collections::HashMap<String, Vec<String>>,
+) -> UiState {
     let inputs = config
         .inputs
         .iter()
@@ -1523,12 +1735,17 @@ fn snapshot(config: &Config, engine: Option<&Engine<CpalBackend>>) -> UiState {
             let rec = engine
                 .filter(|e| i < e.inputs().len())
                 .map(|e| e.input_recorder(i));
+            let routed_apps = routed_names
+                .get(&c.device.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default();
             UiDevice {
                 fx: Some(c.fx),
                 duck: Some(c.duck),
                 muted: Some(c.muted),
                 recording: rec.is_some_and(|r| r.is_recording()),
                 rec_frames: rec.map_or(0, |r| r.frames_written()),
+                routed_apps,
                 ..device(
                     &c.label,
                     &c.device,
@@ -1595,6 +1812,7 @@ fn snapshot(config: &Config, engine: Option<&Engine<CpalBackend>>) -> UiState {
         outputs,
         gains: config.gains.clone(),
         lanes,
+        active_scene: config.active_scene.clone(),
     }
 }
 
@@ -1624,6 +1842,7 @@ mod tests {
             recording: false,
             rec_frames: 0,
             muted: None,
+            routed_apps: Vec::new(),
         }
     }
 
@@ -1637,6 +1856,7 @@ mod tests {
                 outputs: vec![ui_device(true, -120.0, Some(100))],
                 gains: Vec::new(),
                 lanes: Vec::new(),
+                active_scene: None,
             };
             delay.apply(&mut state);
             seen.push(state.inputs[0].level_db);
@@ -1660,6 +1880,7 @@ mod tests {
                     fill_ms: 25.0,
                     ..UiLane::default()
                 }]],
+                active_scene: None,
             };
             delay.apply(&mut state);
             seen.push(state.inputs[0].level_db);
@@ -1689,6 +1910,7 @@ mod tests {
                     muted: false,
                 }]],
                 lanes: vec![vec![UiLane::default()]],
+                active_scene: None,
             };
             delay.apply(&mut state);
             shown.push(state.inputs[0].level_db);
@@ -1733,6 +1955,7 @@ mod tests {
                 outputs: vec![ui_device(true, o0, Some(0)), ui_device(true, o1, Some(0))],
                 gains: vec![vec![g(true), g(false)], vec![g(false), g(true)]],
                 lanes: vec![vec![UiLane::default(); 2]; 2],
+                active_scene: None,
             };
             delay.apply(&mut state);
             dev.push(state.inputs[0].level_db);
@@ -1840,6 +2063,7 @@ mod tests {
                 outputs: vec![ui_device(true, o0, Some(0)), ui_device(true, o1, Some(0))],
                 gains: vec![vec![g, g]],
                 lanes: vec![vec![UiLane::default(); 2]],
+                active_scene: None,
             };
             delay.apply(&mut state);
             shown.push(state.inputs[0].level_db);
@@ -1863,6 +2087,7 @@ mod tests {
             ],
             gains: vec![vec![g(-6.0), g(0.0)]],
             lanes: vec![vec![UiLane::default(); 2]],
+            active_scene: None,
         };
         delay.apply(&mut state);
         // Nothing measured yet: the loudest output counts.

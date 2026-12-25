@@ -468,10 +468,17 @@ impl<B: AudioBackend> Engine<B> {
                 }
             }
         }
-        if let Some(list) = &in_list {
-            for i in 0..self.inputs.len() {
-                if self.live_in[i].is_none() {
-                    if let Some(device) = find_device(list, &self.inputs[i].pattern) {
+        for i in 0..self.inputs.len() {
+            if self.live_in[i].is_none() {
+                let pattern = &self.inputs[i].pattern;
+                if pattern.starts_with("group:") {
+                    let device = DeviceInfo {
+                        id: pattern.clone(),
+                        name: pattern.clone(),
+                    };
+                    events.push(self.connect_input(i, device));
+                } else if let Some(list) = &in_list {
+                    if let Some(device) = find_device(list, pattern) {
                         events.push(self.connect_input(i, device));
                     }
                 }
@@ -705,7 +712,7 @@ impl<B: AudioBackend> Engine<B> {
             return Some(LostReason::StreamError);
         }
         let (device, _) = state.device.as_ref()?;
-        if self.backend.reports_own_end(&device.id) {
+        if device.id.starts_with("group:") || self.backend.reports_own_end(&device.id) {
             return None;
         }
         match list {

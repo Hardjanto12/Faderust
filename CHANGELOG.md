@@ -4,6 +4,20 @@ All notable changes on this fork are recorded here (append-only).
 
 ## [Unreleased] — branch `feat/dsp-and-recorder`
 
+### Added (Inline COMP / LIM Mini-Controls on Desk Output Strips)
+- **`crates/gui/src/widgets.rs`**: Added `compact: bool` (11-LED ring, crisp readout scaling for `40–44 px` mini knobs) and `on_reset: Option<Message>` (right-click or double-click reset) to `Knob` / `KnobState`.
+- **`crates/gui/src/main.rs`**: Added `Edit::OutLimiterReset(usize)` and `App::master_dynamics(o)` placing inline `COMP` and `LIM` mini rotary knobs directly below the `A1` chip and above the output fader on Desk output strips (responsive `44 px` full / `40 px` slim / hidden in Mini mode, synced with `Dialog::OutFx`).
+- **`crates/gui/src/dialogs.rs`**: Updated existing `Knob` literals (`ctl`, `out_fx` COMP & LIMIT) to pass `compact: false` and wired right-click / double-click `on_reset` on Output FX dynamics knobs.
+
+### Added (Per-App Auto-Routing Rules & Scene Profiles)
+- **`crates/engine/src/apps.rs`**, **`apps/wasapi.rs`**, **`apps/capture.rs`**: Added `path: Option<String>` to `AppAudio`/`Session` (populated from existing `QueryFullProcessImageNameW` call) and exported `Source` helpers for reuse by group capture.
+- **`crates/engine/src/apps/active_game.rs`**: Added lightweight Win32 active game detector using `GetForegroundWindow`, fullscreen/borderless monitor bounds, common game library folder markers, an exclusion list, and Alt-Tab sticky tracking (with unit tests).
+- **`crates/engine/src/apps/group.rs`**, **`backend/cpal.rs`**, **`engine.rs`**: Added virtual `group:<id>` multi-app WASAPI process loopback capture (`GroupCapture`) with hot-updatable target PIDs (`update_targets_from_apps`), simultaneous 10 ms 48 kHz stereo mixing, bounded staging queues, and `SleepGuard`. Wired `GROUP_PREFIX` into `CpalBackend` and virtual-device handling into `Engine::maintain_at`.
+- **`crates/core/src/config.rs`**: Added `RuleMatch` (`Exe`, `Pattern`, `ActiveGame`), `RoutingRule`, `SceneTrigger` (`Exe`, `ActiveGame`), extended `Preset` with backwards-compatible `input_mutes`, `output_masters`, `include_fx`, `input_fx`, `output_fx`, and `auto_triggers`, and added `routing_rules`, `auto_park_routed` (default `true`), `active_scene`, `default_scene`, and `auto_switch_scenes` to `Config`. Added legacy & round-trip TOML tests.
+- **`crates/core/src/router.rs`**: Added pure, cross-platform rule and scene trigger evaluator (wildcard glob matching, explicit `app:<exe>` exclusion, priority, fallback to `default_scene`, and idempotent `apply_starter_setup` for Voice/Music/Game) with unit tests.
+- **`crates/core/src/audio.rs`**, **`state.rs`**, **`remote.rs`**: Added `Command::ApplyScene`, `RouterRuntime` (updates group targets, auto-parks newly matched PIDs once onto a quiet Faderust Cable, and runs 2 s debounced scene auto-switching with notices/OSD), `UiDevice::routed_apps`, `UiState::active_scene`, and state helpers (`save_scene`, `save_routing_rules`, `quick_setup_auto_routing`, `set_scene_auto_switch`).
+- **`crates/gui/src/dialogs.rs`**, **`main.rs`**: Upgraded `Apps` dialog with `Running Apps` | `Auto-Routing Rules` tab, 1-click **Quick Setup (Voice / Music / Game)**, rule list with toggles/badges/remove, `+ Add Rule` form, and `Auto-park matched apps` toggle. Upgraded `Presets` dialog into `Scenes & Presets` with `ACTIVE`/`FX`/`AUTO:` badges, `Include Input & Output FX` (default ON), per-scene trigger selector, and global auto-switch + fallback scene controls. Added live routed-app subtitles on `group:*` strips in Desk and Matrix views.
+
 ### Fixed (Secondary Dialog Window Drag in OpenCode TUI)
 - **`crates/gui/src/main.rs`**: Fixed `titlebar(true)` in OpenCode mode dispatching `Message::Drag` (main window) instead of `Message::DialogDrag` (secondary window), which prevented dragging Settings, FX, Presets, and other dialog windows. Also made the `FADERUST` titlebar label draggable and aligned `oc_link` border radius to `0.0`.
 

@@ -36,6 +36,8 @@ fn ctl<'a>(
             max: *range.end(),
             step,
             active: true,
+            compact: false,
+            on_reset: None,
             on_change: Box::new(on_change),
         })
         .width(64)
@@ -848,6 +850,8 @@ fn out_fx(app: &App, o: usize) -> Element<'_, Message> {
             max: 10.0,
             step: 0.1,
             active: f.comp_amount > 0.0,
+            compact: false,
+            on_reset: Some(edit(Edit::OutComp(o, 0.0))),
             on_change: Box::new(move |v| edit(Edit::OutComp(o, (v * 10.0).round() / 10.0))),
         })
         .width(68)
@@ -870,6 +874,8 @@ fn out_fx(app: &App, o: usize) -> Element<'_, Message> {
             max: 0.0,
             step: 0.5,
             active: f.limiter,
+            compact: false,
+            on_reset: Some(edit(Edit::OutLimiterReset(o))),
             on_change: Box::new(move |v| edit(Edit::OutLimiterCeiling(
                 o,
                 (v * 2.0).round() / 2.0
@@ -1129,7 +1135,18 @@ fn error_line(app: &App) -> Element<'static, Message> {
 }
 
 fn apps(app: &App) -> Element<'_, Message> {
-    let mut list = column![].spacing(8);
+    let tab_bar = segmented(vec![
+        ("Running Apps".to_string(), app.apps_tab == 0, edit(Edit::AppsTab(0))),
+        (
+            "Auto-Routing Rules".to_string(),
+            app.apps_tab == 1,
+            edit(Edit::AppsTab(1)),
+        ),
+    ]);
+    if app.apps_tab == 1 {
+        return auto_routing_tab(app, tab_bar);
+    }
+    let mut list = column![tab_bar].spacing(10);
     match &app.apps_data {
         None => list = list.push(hint("Lade …")),
         Some(data) if !data.supported => {
@@ -1320,37 +1337,290 @@ fn apps(app: &App) -> Element<'_, Message> {
     )
 }
 
+fn auto_routing_tab<'a>(app: &'a App, tab_bar: Element<'a, Message>) -> Element<'a, Message> {
+    let cfg = app.config();
+    let has_groups = cfg.inputs.iter().any(|i| i.device.starts_with("group:"));
+    let mut body = column![error_line(app), tab_bar].spacing(12);
+
+    if !has_groups {
+        body = body.push(card(
+            "Quick Setup",
+            column![
+                text("Create Voice, Music, and Game category strips with starter auto-routing rules (Discord, Teams, Spotify, Active Game).")
+                    .size(13)
+                    .color(text_color()),
+                btn(
+                    "Quick Setup (Voice / Music / Game)",
+                    edit(Edit::QuickSetupRouting),
+                    true,
+                ),
+            ]
+            .spacing(10),
+        ));
+    }
+
+    let mut rules_col = column![].spacing(6);
+    if cfg.routing_rules.is_empty() {
+        rules_col = rules_col.push(hint("No auto-routing rules yet."));
+    } else {
+        for (idx, rule) in cfg.routing_rules.iter().enumerate() {
+            let target_label = cfg
+                .inputs
+                .iter()
+                .find(|i| i.device.eq_ignore_ascii_case(&rule.target_group))
+                .map(|i| i.label.clone())
+                .unwrap_or_else(|| {
+                    rule.target_group
+                        .strip_prefix("group:")
+                        .unwrap_or(&rule.target_group)
+                        .to_string()
+                });
+            let badge = container(
+                text(rule.matcher.kind_label())
+                    .size(10)
+                    .font(MONO)
+                    .color(if rule.enabled { signal() } else { muted_color() }),
+            )
+            .padding([2, 6])
+            .style(move |_| container::Style {
+                border: Border {
+                    color: control_border(),
+                    width: 1.0,
+                    radius: if is_opencode() { 0.0 } else { 3.0 }.into(),
+                },
+                ..container::Style::default()
+            });
+            rules_col = rules_col.push(
+                row![
+                    switch(rule.enabled, move |v| edit(Edit::ToggleRule(idx, v))),
+                    badge,
+                    text(rule.matcher.display_value())
+                        .size(13)
+                        .font(MONO)
+                        .color(text_color())
+                        .width(Length::Fill),
+                    text("→").size(13).color(muted_color()),
+                    text(target_label)
+                        .size(13)
+                        .font(BOLD)
+                        .color(text_color()),
+                    btn("Remove", edit(Edit::RemoveRule(idx)), false),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+            );
+        }
+    }
+    body = body.push(card("Active Rules", rules_col));
+
+    let mut targets: Vec<(String, String)> = vec![
+        ("group:voice".into(), "Voice".into()),
+        ("group:music".into(), "Music".into()),
+        ("group:game".into(), "Game".into()),
+    ];
+    for i in &cfg.inputs {
+        if i.device.starts_with("group:")
+            && !targets.iter().any(|(d, _)| d.eq_ignore_ascii_case(&i.device))
+        {
+            targets.push((i.device.to_ascii_lowercase(), i.label.clone()));
+        }
+    }
+    let target_picker = row(targets.into_iter().map(|(dev, lbl)| {
+        let active = app.rule_target.eq_ignore_ascii_case(&dev);
+        btn(lbl, edit(Edit::RuleTarget(dev)), active)
+    }))
+    .spacing(6);
+
+    let kind_picker = segmented(vec![
+        ("Exe".to_string(), app.rule_kind == 0, edit(Edit::RuleKind(0))),
+        (
+            "Pattern".to_string(),
+            app.rule_kind == 1,
+            edit(Edit::RuleKind(1)),
+        ),
+        (
+            "Active Game".to_string(),
+            app.rule_kind == 2,
+            edit(Edit::RuleKind(2)),
+        ),
+    ]);
+
+    let mut add_col = column![kind_picker].spacing(8);
+    if app.rule_kind != 2 {
+        let placeholder = if app.rule_kind == 0 {
+            "discord.exe"
+        } else {
+            "*steamapps*"
+        };
+        add_col = add_col.push(
+            text_input(placeholder, &app.rule_value)
+                .on_input(|t| edit(Edit::RuleValue(t)))
+                .on_submit(edit(Edit::AddRule)),
+        );
+    }
+    add_col = add_col.push(
+        row![
+            text("Target strip:").size(12).color(muted_color()),
+            target_picker,
+            space().width(Length::Fill),
+            btn("Add Rule", edit(Edit::AddRule), true),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    );
+    body = body.push(card("Add Rule", add_col));
+
+    body = body.push(
+        check(cfg.auto_park_routed)
+            .label("Auto-park matched apps to quiet Faderust Cable (prevents double audio)")
+            .on_toggle(|v| edit(Edit::AutoParkRouted(v))),
+    );
+
+    frame(
+        "Auto-Routing".into(),
+        600.0,
+        false,
+        body.into(),
+        row![btn("Refresh", edit(Edit::Refresh), false)]
+            .spacing(8)
+            .into(),
+    )
+}
+
 fn presets(app: &App) -> Element<'_, Message> {
+    let cfg = app.config();
+    let active_name = app
+        .active_scene
+        .as_deref()
+        .or(cfg.active_scene.as_deref());
     let mut list = column![].spacing(8);
-    for p in &app.presets {
+    if cfg.presets.is_empty() {
+        list = list.push(hint("No scenes saved yet."));
+    }
+    for p in &cfg.presets {
+        let is_active = active_name == Some(p.name.as_str());
+        let mut meta = row![
+            text(p.name.clone())
+                .size(14)
+                .font(if is_active { BOLD } else { iced::Font::DEFAULT })
+                .color(text_color()),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center);
+        if is_active {
+            meta = meta.push(
+                text("ACTIVE")
+                    .size(10)
+                    .font(MONO)
+                    .color(signal()),
+            );
+        }
+        if p.include_fx {
+            meta = meta.push(
+                text("FX")
+                    .size(10)
+                    .font(MONO)
+                    .color(muted_color()),
+            );
+        }
+        for t in &p.auto_triggers {
+            meta = meta.push(
+                text(t.badge())
+                    .size(10)
+                    .font(MONO)
+                    .color(accent_light()),
+            );
+        }
         list = list.push(
             row![
-                container(text(p.clone()).size(14).color(text_color())).width(Length::Fill),
-                btn("Laden", edit(Edit::LoadPreset(p.clone())), true),
-                btn("Export", edit(Edit::ExportPreset(p.clone())), false),
-                btn("Löschen", edit(Edit::DeletePreset(p.clone())), false),
+                container(meta).width(Length::Fill),
+                btn("Load", edit(Edit::LoadPreset(p.name.clone())), is_active),
+                btn("Export", edit(Edit::ExportPreset(p.name.clone())), false),
+                btn("Delete", edit(Edit::DeletePreset(p.name.clone())), false),
             ]
             .spacing(8)
             .align_y(Vertical::Center),
         );
     }
-    let body = column![
-        error_line(app),
-        h3("Gespeicherte Presets"),
-        list,
-        btn("Preset importieren …", edit(Edit::ImportPreset), false),
-        h3("Aktuelle Einstellung speichern"),
+
+    let trigger_picker = segmented(vec![
+        (
+            "Manual".to_string(),
+            app.scene_trigger_kind == 0,
+            edit(Edit::SceneTriggerKind(0)),
+        ),
+        (
+            "Active Game".to_string(),
+            app.scene_trigger_kind == 1,
+            edit(Edit::SceneTriggerKind(1)),
+        ),
+        (
+            "App .exe".to_string(),
+            app.scene_trigger_kind == 2,
+            edit(Edit::SceneTriggerKind(2)),
+        ),
+    ]);
+
+    let mut save_col = column![
         row![
-            text_input("Name", &app.new_preset)
+            text_input("Scene name", &app.new_preset)
                 .on_input(|t| edit(Edit::NewPreset(t)))
                 .on_submit(edit(Edit::SavePreset)),
-            btn("Speichern", edit(Edit::SavePreset), true),
+            btn("Save Scene", edit(Edit::SavePreset), true),
         ]
         .spacing(8),
-        hint("Ein Preset merkt sich Fader, Stumm und Effekte aller Eingänge."),
+        check(app.scene_include_fx)
+            .label("Include Input & Output FX (EQ, Comp, Limiter, Denoise)")
+            .on_toggle(|v| edit(Edit::SceneIncludeFx(v))),
+        row![
+            text("Auto-switch trigger:").size(12).color(muted_color()),
+            trigger_picker,
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    ]
+    .spacing(8);
+
+    if app.scene_trigger_kind == 2 {
+        save_col = save_col.push(
+            text_input("obs64.exe", &app.scene_trigger_exe)
+                .on_input(|t| edit(Edit::SceneTriggerExe(t))),
+        );
+    }
+
+    let mut default_choices: Vec<(Option<String>, String)> = vec![(None, "None".into())];
+    for p in &cfg.presets {
+        default_choices.push((Some(p.name.clone()), p.name.clone()));
+    }
+    let default_row = row(default_choices.into_iter().map(|(val, lbl)| {
+        let active = cfg.default_scene == val;
+        btn(lbl, edit(Edit::DefaultScene(val)), active)
+    }))
+    .spacing(6);
+
+    let auto_col = column![
+        check(cfg.auto_switch_scenes)
+            .label("Auto-switch scenes when a matching trigger app or game starts")
+            .on_toggle(|v| edit(Edit::SceneAutoSwitch(v))),
+        row![
+            text("Fallback / default scene:").size(12).color(muted_color()),
+            default_row,
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    ]
+    .spacing(8);
+
+    let body = column![
+        error_line(app),
+        card("Saved Scenes", list),
+        btn("Import scene …", edit(Edit::ImportPreset), false),
+        card("Save Current State as Scene", save_col),
+        card("Auto-Switch", auto_col),
+        hint("Scenes save faders, mutes, output masters, and optionally all Input & Output FX."),
     ]
     .spacing(10);
-    frame("Presets".into(), 520.0, false, body.into(), no_footer())
+    frame("Scenes & Presets".into(), 600.0, false, body.into(), no_footer())
 }
 
 fn soundboard(app: &App) -> Element<'_, Message> {
