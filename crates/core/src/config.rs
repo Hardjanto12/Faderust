@@ -165,6 +165,7 @@ impl From<EqBand> for EngineEqBand {
 pub struct OutputFx {
     pub eq_enabled: bool,
     pub eq: [EqBand; EQ_BANDS],
+    pub comp_amount: f32,
     pub limiter: bool,
     pub limiter_ceiling_db: f32,
     pub delay_ms: f32,
@@ -181,6 +182,7 @@ impl From<OutputFxSettings> for OutputFx {
         Self {
             eq_enabled: s.eq_enabled,
             eq: s.eq.map(Into::into),
+            comp_amount: s.comp_amount,
             limiter: s.limiter,
             limiter_ceiling_db: s.limiter_ceiling_db,
             delay_ms: s.delay_ms,
@@ -193,6 +195,7 @@ impl From<OutputFx> for OutputFxSettings {
         Self {
             eq_enabled: f.eq_enabled,
             eq: f.eq.map(Into::into),
+            comp_amount: f.comp_amount,
             limiter: f.limiter,
             limiter_ceiling_db: f.limiter_ceiling_db,
             delay_ms: f.delay_ms,
@@ -325,6 +328,16 @@ impl RecordFormat {
             Self::WavI16 => "WAV 16-bit PCM",
             Self::AiffI16 => "AIFF 16-bit PCM",
             Self::AiffI24 => "AIFF 24-bit PCM",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::WavF32 => "WAV 32F",
+            Self::WavI24 => "WAV 24",
+            Self::WavI16 => "WAV 16",
+            Self::AiffI16 => "AIFF 16",
+            Self::AiffI24 => "AIFF 24",
         }
     }
 }

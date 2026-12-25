@@ -115,6 +115,9 @@ pub struct Knob<'a> {
     pub min: f32,
     pub max: f32,
     pub step: f32,
+    /// When false, the LED ring and pointer stay unlit so a bypassed
+    /// control (e.g. a limiter at 0.0 dB) does not look engaged.
+    pub active: bool,
     pub on_change: Box<dyn Fn(f32) -> Message + 'a>,
 }
 
@@ -200,17 +203,16 @@ impl canvas::Program<Message> for Knob<'_> {
         let ring = s * 0.43;
         let frac = self.frac();
         let lit_color = part(Part::Knob).unwrap_or_else(accent_light);
-        let off = mix(well(), border(), 0.55);
+        let flat_tui = is_opencode();
+        let off = mix(well(), border(), if flat_tui { 0.7 } else { 0.55 });
         let lit_n = (frac * (LEDS - 1) as f32 + 0.0001).floor() as usize;
         for j in 0..LEDS {
             let t = j as f32 / (LEDS - 1) as f32;
             let a = (-135.0 + 270.0 * t).to_radians();
             let at = Point::new(c.x + a.sin() * ring, c.y - a.cos() * ring);
-            // The first LED is always lit, so a knob at its minimum still shows where it is.
-            let lit = j <= lit_n;
+            let lit = self.active && j <= lit_n;
             let r = (s * 0.05).max(1.5);
-            if lit {
-                // Soft halo, strongest at the tip of the lit arc.
+            if lit && !flat_tui {
                 let tip = if j == lit_n { 0.35 } else { 0.14 };
                 f.fill(
                     &Path::circle(at, r * 2.1),
@@ -230,45 +232,57 @@ impl canvas::Program<Message> for Knob<'_> {
             );
         }
         let body = s * 0.31;
-        // Drop shadow, then the cap with a dark rim and a flat face.
+        if !flat_tui {
+            f.fill(
+                &Path::circle(Point::new(c.x, c.y + 1.5), body + 1.0),
+                Fill::from(Color {
+                    a: 0.45,
+                    ..Color::BLACK
+                }),
+            );
+        }
         f.fill(
-            &Path::circle(Point::new(c.x, c.y + 1.5), body + 1.0),
-            Fill::from(Color {
-                a: 0.45,
-                ..Color::BLACK
-            }),
+            &Path::circle(c, body),
+            Fill::from(if flat_tui { panel_2() } else { rgb(46, 49, 55) }),
         );
-        f.fill(&Path::circle(c, body), Fill::from(rgb(46, 49, 55)));
         f.stroke(
             &Path::circle(c, body),
             Stroke::default()
-                .with_color(rgb(12, 13, 15))
-                .with_width(1.5),
+                .with_color(if flat_tui {
+                    if self.active {
+                        lit_color
+                    } else {
+                        rgb(120, 114, 114)
+                    }
+                } else {
+                    rgb(12, 13, 15)
+                })
+                .with_width(if flat_tui { 1.0 } else { 1.5 }),
         );
-        f.fill(&Path::circle(c, body * 0.84), Fill::from(rgb(24, 25, 29)));
-        // Light edge on top, like the console caps.
-        f.stroke(
-            &Path::new(|b| {
-                b.arc(canvas::path::Arc {
-                    center: c,
-                    radius: body - 1.0,
-                    start_angle: iced::Radians(-2.6),
-                    end_angle: iced::Radians(-0.55),
-                });
-            }),
-            Stroke::default()
-                .with_color(rgb(110, 116, 124))
-                .with_width(1.0),
-        );
-        // The pointer is a short line on the rim; the value sits in the middle.
+        if !flat_tui {
+            f.fill(&Path::circle(c, body * 0.84), Fill::from(rgb(24, 25, 29)));
+            f.stroke(
+                &Path::new(|b| {
+                    b.arc(canvas::path::Arc {
+                        center: c,
+                        radius: body - 1.0,
+                        start_angle: iced::Radians(-2.6),
+                        end_angle: iced::Radians(-0.55),
+                    });
+                }),
+                Stroke::default()
+                    .with_color(rgb(110, 116, 124))
+                    .with_width(1.0),
+            );
+        }
         let a = (-135.0 + 270.0 * frac).to_radians();
         let tip = Point::new(c.x + a.sin() * body * 0.92, c.y - a.cos() * body * 0.92);
         let root = Point::new(c.x + a.sin() * body * 0.62, c.y - a.cos() * body * 0.62);
         f.stroke(
             &Path::line(root, tip),
             Stroke::default()
-                .with_color(lit_color)
-                .with_width(2.6)
+                .with_color(if self.active { lit_color } else { muted_color() })
+                .with_width(if flat_tui { 2.0 } else { 2.6 })
                 .with_line_cap(canvas::LineCap::Round),
         );
         let shown = if self.step >= 1.0 || self.max - self.min >= 100.0 {
@@ -279,8 +293,13 @@ impl canvas::Program<Message> for Knob<'_> {
         f.fill_text(canvas::Text {
             content: shown,
             position: c,
-            color: rgb(214, 218, 224),
+            color: if self.active {
+                text_color()
+            } else {
+                muted_color()
+            },
             size: iced::Pixels((s * 0.17).max(9.0)),
+            font: if flat_tui { MONO } else { iced::Font::DEFAULT },
             align_x: iced::alignment::Horizontal::Center.into(),
             align_y: iced::alignment::Vertical::Center,
             ..canvas::Text::default()

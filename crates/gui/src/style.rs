@@ -626,6 +626,23 @@ fn restyle(look: Look, status: button::Status, mut st: button::Style) -> button:
     st
 }
 
+fn control_border() -> Color {
+    if is_opencode() {
+        // Meets WCAG 1.4.11 (3:1 non-text contrast) on OpenCode card/panel surfaces.
+        if text_color().r > 0.5 {
+            rgb(120, 114, 114)
+        } else {
+            rgb(138, 133, 133)
+        }
+    } else {
+        border()
+    }
+}
+
+fn control_radius(default: f32) -> f32 {
+    if is_opencode() { 0.0 } else { default }
+}
+
 fn key_style(look: Look, status: button::Status, flat: bool) -> button::Style {
     if is_opencode() {
         let primary = look != Look::Secondary;
@@ -645,9 +662,9 @@ fn key_style(look: Look, status: button::Status, flat: bool) -> button::Style {
         let edge = if primary {
             tone
         } else if hot {
-            muted_color()
+            text_color()
         } else {
-            border()
+            control_border()
         };
         return button::Style {
             background: Some(Background::Color(bg_color)),
@@ -655,10 +672,10 @@ fn key_style(look: Look, status: button::Status, flat: bool) -> button::Style {
             border: Border {
                 color: edge,
                 width: 1.0,
-                radius: 4.0.into(),
+                radius: 0.0.into(),
             },
             shadow: Shadow::default(),
-            snap: false,
+            snap: true,
         };
     }
     restyle(look, status, key_style_base(look, status, flat))
@@ -736,9 +753,9 @@ where
                 handle_color: muted_color(),
                 background: Background::Color(well_light()),
                 border: Border {
-                    color: if hot { accent() } else { border() },
+                    color: if hot { accent() } else { control_border() },
                     width: 1.0,
-                    radius: 4.0.into(),
+                    radius: control_radius(4.0).into(),
                 },
             }
         })
@@ -747,7 +764,7 @@ where
             border: Border {
                 color: accent(),
                 width: 1.0,
-                radius: 4.0.into(),
+                radius: control_radius(4.0).into(),
             },
             text_color: text_color(),
             selected_text_color: on_accent(),
@@ -788,10 +805,10 @@ pub fn input<'a, M: Clone + 'a>(placeholder: &str, value: &str) -> text_input::T
                 } else if hot {
                     accent_light()
                 } else {
-                    border()
+                    control_border()
                 },
                 width: 1.0,
-                radius: 4.0.into(),
+                radius: control_radius(4.0).into(),
             },
             icon: muted_color(),
             placeholder: muted_color(),
@@ -816,9 +833,9 @@ pub fn check<'a, M: 'a>(on: bool) -> checkbox::Checkbox<'a, M> {
             background: Background::Color(if checked { accent() } else { well_light() }),
             icon_color: on_accent(),
             border: Border {
-                color: if checked || hot { accent() } else { border() },
+                color: if checked || hot { accent() } else { control_border() },
                 width: 1.0,
-                radius: 3.0.into(),
+                radius: control_radius(3.0).into(),
             },
             text_color: Some(text_color()),
         }

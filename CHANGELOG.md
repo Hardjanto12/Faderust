@@ -4,6 +4,20 @@ All notable changes on this fork are recorded here (append-only).
 
 ## [Unreleased] — branch `feat/dsp-and-recorder`
 
+### Fixed (Secondary Dialog Window Drag in OpenCode TUI)
+- **`crates/gui/src/main.rs`**: Fixed `titlebar(true)` in OpenCode mode dispatching `Message::Drag` (main window) instead of `Message::DialogDrag` (secondary window), which prevented dragging Settings, FX, Presets, and other dialog windows. Also made the `FADERUST` titlebar label draggable and aligned `oc_link` border radius to `0.0`.
+
+### Fixed (Output FX Dialog Slop, Recording Overflow & OpenCode TUI Consistency)
+- **`crates/core/src/config.rs`**: Added `RecordFormat::short_label()` (`WAV 32F`, `WAV 24`, `WAV 16`, `AIFF 16`, `AIFF 24`) so format selector buttons fit cleanly on one row while status text retains full labels.
+- **`crates/gui/src/widgets.rs`**: Added `Knob::active` so bypassed controls (`LIMIT` off at `0.0 dB`, `COMP` at `0.0`) render unlit LED rings and muted pointers. Under `is_opencode()`, disabled soft LED halo glow and drop shadow and switched knob readout to `MONO`.
+- **`crates/gui/src/style.rs`**: Unified OpenCode TUI control geometry to `0px` border radius across buttons, pickers, inputs, and checkboxes, and raised OpenCode interactive control border contrast to meet WCAG 1.4.11 (`>= 3:1` against card/panel surfaces).
+- **`crates/gui/src/dialogs.rs`**: Fixed `RECORDING` format button overflow/clipping using `short_label()` with equal `FillPortion(1)` columns. Rebuilt `Dynamics` card as two balanced centered columns (`COMP` + `Reset` | divider | `LIMIT` + `Active`) with concise copy and `MONO` buttons in OpenCode themes.
+
+### Added (Voicemeeter-Style Output Comp & Limit Knobs + Reset EQ Buttons)
+- **`crates/engine/src/output_fx.rs`**: Added Voicemeeter-style one-knob output compressor (`comp_amount`, `0.0..=10.0`, default `0.0`) reusing `fx::Compressor` with automatic speech-friendly curve (`threshold = -3.6 * amt dB`, `ratio = 1 + 0.5 * amt`, `attack = 8 ms`, `release = 160 ms`, `makeup = 1.4 * amt dB`). Added `one_knob_comp_boosts_quiet_speech_and_tames_peaks` unit test.
+- **`crates/core/src/config.rs`**: Added `comp_amount` (`compAmount`) to `OutputFx` with neutral default `0.0` for backward-compatible TOML configs.
+- **`crates/gui/src/main.rs`**, **`dialogs.rs`**: Added rotary **`COMP`** (`0.0..=10.0`) and **`LIMIT`** (`-12.0..=0.0 dB`, auto-enables limiter below `0.0 dB`) knobs in the Output FX dialog (`Dynamics (Comp & Limit)` card), plus **`Reset EQ`** buttons for both input 3-band EQ (`Edit::EqReset`) and output 6-band EQ (`Edit::OutEqReset`).
+
 ### Added (Stage 2: Audio Quality, WASAPI Exclusive & Zero-Glitch Reconnect)
 - **`crates/engine/src/fx.rs`**: Upgraded `Biquad` coefficients and TDF-II state to `f64` with denormal flushing (`< 1e-30`) for high-precision low-frequency/high-Q EQ; added `biquad_f64_low_freq_high_q_is_stable_and_flushes_denormals` test.
 - **`crates/engine/src/lane.rs`**, **`engine.rs`**: Added optional `hq_drift` flag (default `false`) to `LaneSpec` / `EngineConfig` to use 256-tap Sinc resampling for same-rate drift correction; added `hq_drift_keeps_the_top_octave_flat` test.

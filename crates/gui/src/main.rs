@@ -563,10 +563,13 @@ pub enum Edit {
     ReverbMix(usize, f32),
     Pan(usize, f32),
     ResetFx(usize),
+    EqReset(usize),
     OutEqEnabled(usize, bool),
     OutEqGain(usize, usize, f32),
     OutEqFreq(usize, usize, f32),
     OutEqQ(usize, usize, f32),
+    OutEqReset(usize),
+    OutComp(usize, f32),
     OutLimiter(usize, bool),
     OutLimiterCeiling(usize, f32),
     OutDelayMs(usize, f32),
@@ -3083,6 +3086,10 @@ impl App {
                 self.set_fx(i, |f| *f = CoreFx::default().into());
                 self.set_duck(i, |d| *d = Duck::default());
             }
+            Edit::EqReset(i) => self.set_fx(i, |f| {
+                f.low_cut = 0;
+                f.eq = [0.0; 3];
+            }),
             Edit::OutEqEnabled(o, on) => self.set_out_fx(o, |f| f.eq_enabled = on),
             Edit::OutEqGain(o, b, v) => self.set_out_fx(o, |f| {
                 if let Some(band) = f.eq.get_mut(b) {
@@ -3099,8 +3106,18 @@ impl App {
                     band.q = v;
                 }
             }),
+            Edit::OutEqReset(o) => self.set_out_fx(o, |f| {
+                f.eq = CoreOutputFx::default().eq;
+            }),
+            Edit::OutComp(o, v) => self.set_out_fx(o, |f| f.comp_amount = v),
             Edit::OutLimiter(o, on) => self.set_out_fx(o, |f| f.limiter = on),
-            Edit::OutLimiterCeiling(o, v) => self.set_out_fx(o, |f| f.limiter_ceiling_db = v),
+            Edit::OutLimiterCeiling(o, v) => self.set_out_fx(o, |f| {
+                f.limiter_ceiling_db = v;
+                // Lowering the ceiling knob enables the limiter automatically (Voicemeeter feel).
+                if v < 0.0 {
+                    f.limiter = true;
+                }
+            }),
             Edit::OutDelayMs(o, v) => self.set_out_fx(o, |f| f.delay_ms = v),
             Edit::OutFxReset(o) => self.set_out_fx(o, |f| *f = CoreOutputFx::default()),
             Edit::Refresh => {
@@ -4077,7 +4094,7 @@ impl App {
                         border: Border {
                             color: if active { border() } else { Color::TRANSPARENT },
                             width: 1.0,
-                            radius: 4.0.into(),
+                            radius: 0.0.into(),
                         },
                         ..button::Style::default()
                     }
@@ -4086,11 +4103,25 @@ impl App {
             };
             let is_desk = matches!(self.view, View::Desk);
             let is_matrix = matches!(self.view, View::Matrix);
+            let drag_msg = if dialog {
+                Message::DialogDrag
+            } else {
+                Message::Drag
+            };
+            let max_msg = if dialog {
+                Message::DialogMax
+            } else {
+                Message::ToggleMax
+            };
             let mut bar = row![
-                text("FADERUST")
-                    .size(if oc_compact { 12 } else { 14 })
-                    .font(BOLD)
-                    .color(text_color()),
+                iced::widget::mouse_area(
+                    text("FADERUST")
+                        .size(if oc_compact { 12 } else { 14 })
+                        .font(BOLD)
+                        .color(text_color()),
+                )
+                .on_press(drag_msg.clone())
+                .on_double_click(max_msg.clone()),
                 space().width(if oc_compact { 6 } else { 14 }),
             ]
             .spacing(if oc_compact { 2 } else { 4 })
@@ -4176,12 +4207,8 @@ impl App {
             bar = bar
                 .push(
                     iced::widget::mouse_area(space().width(Length::Fill).height(Length::Fill))
-                        .on_press(Message::Drag)
-                        .on_double_click(if dialog {
-                            Message::DialogMax
-                        } else {
-                            Message::ToggleMax
-                        }),
+                        .on_press(drag_msg)
+                        .on_double_click(max_msg),
                 )
                 .push(win(
                     icons::Glyph::WinMin,

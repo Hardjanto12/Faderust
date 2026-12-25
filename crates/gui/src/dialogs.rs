@@ -35,6 +35,7 @@ fn ctl<'a>(
             min: *range.start(),
             max: *range.end(),
             step,
+            active: true,
             on_change: Box::new(on_change),
         })
         .width(64)
@@ -165,7 +166,13 @@ fn btn(label: impl Into<String>, msg: Message, primary: bool) -> Element<'static
     } else {
         Look::Secondary
     };
-    button(text(label.into()).size(13).color(look_text(look)))
+    let mut t = text(label.into()).size(12).color(look_text(look));
+    if is_opencode() {
+        t = t.font(MONO);
+    } else {
+        t = t.size(13);
+    }
+    button(t)
         .padding([6, 14])
         .on_press(msg)
         .style(flat(look))
@@ -513,7 +520,13 @@ fn fx(app: &App, i: usize) -> Element<'_, Message> {
     let eq_card = card(
         "EQ",
         column![
-            eq_style,
+            row![
+                eq_style,
+                space().width(Length::Fill),
+                btn("Reset EQ", edit(Edit::EqReset(i)), false),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
             row![
                 eq_scale,
                 band(0, "Bass", "120 Hz"),
@@ -803,30 +816,92 @@ fn out_fx(app: &App, o: usize) -> Element<'_, Message> {
     let eq_card = card(
         "6-Band EQ",
         column![
-            check(f.eq_enabled)
-                .label("Enable 6-band parametric EQ")
-                .on_toggle(move |v| edit(Edit::OutEqEnabled(o, v))),
+            row![
+                check(f.eq_enabled)
+                    .label("Enable 6-band parametric EQ")
+                    .on_toggle(move |v| edit(Edit::OutEqEnabled(o, v))),
+                space().width(Length::Fill),
+                btn("Reset EQ", edit(Edit::OutEqReset(o)), false),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
             bands,
             hint("Band 1: low shelf, Bands 2-5: peaking with Q, Band 6: high shelf (+/-18 dB)."),
         ]
         .spacing(10),
     );
+    let comp_label = if f.comp_amount <= 0.0 {
+        "OFF".to_string()
+    } else {
+        format!("{:.1}", f.comp_amount)
+    };
+    let limit_label = if !f.limiter {
+        "OFF".to_string()
+    } else {
+        format!("{:.1} dB", f.limiter_ceiling_db)
+    };
+    let comp_knob = column![
+        text("COMP").font(MONO).size(11).color(muted_color()),
+        iced::widget::Canvas::new(crate::widgets::Knob {
+            value: f.comp_amount,
+            min: 0.0,
+            max: 10.0,
+            step: 0.1,
+            active: f.comp_amount > 0.0,
+            on_change: Box::new(move |v| edit(Edit::OutComp(o, (v * 10.0).round() / 10.0))),
+        })
+        .width(68)
+        .height(68),
+        text(comp_label).font(MONO).size(12).color(if f.comp_amount > 0.0 {
+            text_color()
+        } else {
+            muted_color()
+        }),
+        btn("Reset", edit(Edit::OutComp(o, 0.0)), false),
+    ]
+    .spacing(6)
+    .align_x(Horizontal::Center)
+    .width(Length::FillPortion(1));
+    let limit_knob = column![
+        text("LIMIT").font(MONO).size(11).color(muted_color()),
+        iced::widget::Canvas::new(crate::widgets::Knob {
+            value: f.limiter_ceiling_db,
+            min: -12.0,
+            max: 0.0,
+            step: 0.5,
+            active: f.limiter,
+            on_change: Box::new(move |v| edit(Edit::OutLimiterCeiling(
+                o,
+                (v * 2.0).round() / 2.0
+            ))),
+        })
+        .width(68)
+        .height(68),
+        text(limit_label).font(MONO).size(12).color(if f.limiter {
+            text_color()
+        } else {
+            muted_color()
+        }),
+        check(f.limiter)
+            .label("Active")
+            .on_toggle(move |v| edit(Edit::OutLimiter(o, v))),
+    ]
+    .spacing(6)
+    .align_x(Horizontal::Center)
+    .width(Length::FillPortion(1));
+    let divider = container(space().width(1).height(112)).style(|_| container::Style {
+        background: Some(Background::Color(border())),
+        ..container::Style::default()
+    });
     let limiter_card = card(
-        "Limiter",
+        "Dynamics",
         column![
-            check(f.limiter)
-                .label("Output limiter enabled")
-                .on_toggle(move |v| edit(Edit::OutLimiter(o, v))),
-            fx_row(
-                "Ceiling",
-                format!("{:.1} dB", f.limiter_ceiling_db),
-                ctl(app, -12.0..=0.0, f.limiter_ceiling_db, 0.5, move |v| edit(
-                    Edit::OutLimiterCeiling(o, (v * 2.0).round() / 2.0)
-                ))
-            ),
-            hint("Protects this output bus against clipping."),
+            row![comp_knob, divider, limit_knob]
+                .spacing(12)
+                .align_y(Vertical::Top),
+            hint("Comp lifts quiet speech. Limit caps peaks."),
         ]
-        .spacing(8),
+        .spacing(10),
     );
     let delay_card = card(
         "Sync Delay",
@@ -838,7 +913,7 @@ fn out_fx(app: &App, o: usize) -> Element<'_, Message> {
                     Edit::OutDelayMs(o, (v / 5.0).round() * 5.0)
                 ))
             ),
-            hint("Aligns timing between speakers, TV, or wireless headphones."),
+            hint("Aligns latency across speakers or wireless headsets."),
         ]
         .spacing(8),
     );
@@ -848,18 +923,21 @@ fn out_fx(app: &App, o: usize) -> Element<'_, Message> {
         format!("Ready ({})", app.record_format.label())
     };
     let multitrack_active = app.strips.iter().any(|s| s.recording);
-    let format_row = segmented(
-        faderust_core::config::RecordFormat::ALL
-            .into_iter()
-            .map(|fmt| {
-                (
-                    fmt.label().to_string(),
-                    app.record_format == fmt,
-                    Message::RecordFormat(fmt),
-                )
-            })
-            .collect(),
-    );
+    let format_row = row(faderust_core::config::RecordFormat::ALL.into_iter().map(|fmt| {
+        let on = app.record_format == fmt;
+        let look = if on { Look::Primary } else { Look::Secondary };
+        let mut lbl = text(fmt.short_label()).size(11).color(look_text(look)).center();
+        if is_opencode() {
+            lbl = lbl.font(MONO);
+        }
+        button(lbl)
+            .width(Length::FillPortion(1))
+            .padding([6, 4])
+            .on_press(Message::RecordFormat(fmt))
+            .style(flat(look))
+            .into()
+    }))
+    .spacing(2);
     let rec_card = card(
         "Recording",
         column![
@@ -885,9 +963,9 @@ fn out_fx(app: &App, o: usize) -> Element<'_, Message> {
             format_row,
             row![
                 text(if multitrack_active {
-                    "Multitrack active (recording inputs separately)."
+                    "Multitrack recording active."
                 } else {
-                    "Multitrack: record all connected inputs as separate files."
+                    "Multitrack: separate file per input."
                 })
                 .size(12)
                 .color(if multitrack_active {
@@ -908,9 +986,9 @@ fn out_fx(app: &App, o: usize) -> Element<'_, Message> {
             ]
             .spacing(10)
             .align_y(Vertical::Center),
-            hint("Records output buses or individual inputs (post-FX) as WAV/AIFF."),
+            hint("Records post-FX audio to WAV or AIFF."),
         ]
-        .spacing(8),
+        .spacing(10),
     );
     let body = scroll(
         column![

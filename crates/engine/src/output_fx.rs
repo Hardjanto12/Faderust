@@ -7,12 +7,14 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::fx::{Biquad, Limiter};
+use crate::fx::{Biquad, Compressor, Limiter};
 
 /// Number of parametric EQ bands per output bus.
 pub const EQ_BANDS: usize = 6;
 /// Maximum synchronization delay per output bus, in milliseconds.
 pub const MAX_DELAY_MS: f32 = 500.0;
+/// Maximum value for the Voicemeeter-style one-knob output compressor.
+pub const MAX_COMP_AMOUNT: f32 = 10.0;
 
 /// Default center frequencies for the 6-band output EQ.
 pub const DEFAULT_BAND_HZ: [f32; EQ_BANDS] = [80.0, 250.0, 800.0, 2_500.0, 6_000.0, 12_000.0];
@@ -60,6 +62,10 @@ pub struct OutputFxSettings {
     pub eq_enabled: bool,
     /// Band 0 is a low shelf, band 5 is a high shelf, bands 1–4 are peaking.
     pub eq: [EqBand; EQ_BANDS],
+    /// Voicemeeter-style one-knob compressor (0 = off, 10 = maximum).
+    /// Automatically lowers threshold, raises ratio, and adds makeup gain so
+    /// quiet speech/dialog is boosted without clipping.
+    pub comp_amount: f32,
     /// Enables the brickwall output limiter.
     pub limiter: bool,
     /// Limiter ceiling in dBFS (-12…0).
@@ -73,6 +79,7 @@ impl Default for OutputFxSettings {
         Self {
             eq_enabled: false,
             eq: DEFAULT_BAND_HZ.map(|hz| EqBand::new(hz, 0.0, 1.0)),
+            comp_amount: 0.0,
             limiter: false,
             limiter_ceiling_db: -0.5,
             delay_ms: 0.0,
@@ -98,6 +105,7 @@ impl OutputFxSettings {
         Self {
             eq_enabled: self.eq_enabled,
             eq,
+            comp_amount: clamp(self.comp_amount, d.comp_amount, 0.0, MAX_COMP_AMOUNT),
             limiter: self.limiter,
             limiter_ceiling_db: clamp(self.limiter_ceiling_db, d.limiter_ceiling_db, -12.0, 0.0),
             delay_ms: clamp(self.delay_ms, d.delay_ms, 0.0, MAX_DELAY_MS),
@@ -127,6 +135,7 @@ impl AtomicEqBand {
 pub struct OutputFx {
     eq_enabled: AtomicBool,
     eq: [AtomicEqBand; EQ_BANDS],
+    comp_amount: AtomicU32,
     limiter: AtomicBool,
     limiter_ceiling_db: AtomicU32,
     delay_ms: AtomicU32,
@@ -145,6 +154,7 @@ impl Default for OutputFx {
                 AtomicEqBand::zero(),
                 AtomicEqBand::zero(),
             ],
+            comp_amount: AtomicU32::new(0),
             limiter: AtomicBool::new(false),
             limiter_ceiling_db: AtomicU32::new(0),
             delay_ms: AtomicU32::new(0),
@@ -169,6 +179,7 @@ impl OutputFx {
             dst.gain_db.store(src.gain_db.to_bits(), r);
             dst.q.store(src.q.to_bits(), r);
         }
+        self.comp_amount.store(s.comp_amount.to_bits(), r);
         self.limiter.store(s.limiter, r);
         self.limiter_ceiling_db
             .store(s.limiter_ceiling_db.to_bits(), r);
@@ -187,6 +198,7 @@ impl OutputFx {
         OutputFxSettings {
             eq_enabled: self.eq_enabled.load(r),
             eq,
+            comp_amount: f(&self.comp_amount),
             limiter: self.limiter.load(r),
             limiter_ceiling_db: f(&self.limiter_ceiling_db),
             delay_ms: f(&self.delay_ms),
@@ -249,12 +261,13 @@ impl SyncDelay {
     }
 }
 
-/// Real-time-safe output bus processor (6-band EQ, limiter, sync delay).
+/// Real-time-safe output bus processor (6-band EQ, 1-knob compressor, limiter, sync delay).
 pub struct OutputFxChain {
     rate: f32,
     seen: Option<u32>,
     settings: OutputFxSettings,
     bands: [Biquad; EQ_BANDS],
+    comp: Compressor,
     limiter: Limiter,
     delay: SyncDelay,
 }
@@ -267,6 +280,7 @@ impl OutputFxChain {
             seen: None,
             settings: OutputFxSettings::default(),
             bands: [Biquad::IDENTITY; EQ_BANDS],
+            comp: Compressor::new(rate),
             limiter: Limiter::new(rate),
             delay: SyncDelay::new(rate),
         }
@@ -284,6 +298,13 @@ impl OutputFxChain {
                 _ => self.bands[i].peak_q(rate, band.freq_hz, band.gain_db, band.q),
             };
         }
+        // Voicemeeter-style one-knob curve tuned for dialogue / quiet speech boost.
+        let amt = s.comp_amount.clamp(0.0, MAX_COMP_AMOUNT);
+        let threshold_db = -3.6 * amt;
+        let ratio = 1.0 + 0.5 * amt;
+        let makeup_db = 1.4 * amt;
+        self.comp
+            .set(rate, threshold_db, ratio, 8.0, 160.0, makeup_db);
         self.limiter.set(s.limiter_ceiling_db);
         self.delay.set_ms(rate, s.delay_ms);
     }
@@ -306,6 +327,11 @@ impl OutputFxChain {
                     }
                 }
             }
+        }
+        if s.comp_amount > 0.0 {
+            self.comp.run(frames);
+        } else {
+            self.comp.reset();
         }
         if s.limiter {
             self.limiter.run(frames);
@@ -384,6 +410,7 @@ mod tests {
     fn sanitizes_out_of_range_values() {
         let s = OutputFxSettings {
             eq: [EqBand::new(5.0, 99.0, f32::NAN); EQ_BANDS],
+            comp_amount: 42.0,
             limiter_ceiling_db: 10.0,
             delay_ms: 5000.0,
             ..Default::default()
@@ -392,7 +419,37 @@ mod tests {
         assert_eq!(s.eq[0].freq_hz, 20.0);
         assert_eq!(s.eq[0].gain_db, 18.0);
         assert_eq!(s.eq[0].q, 1.0);
+        assert_eq!(s.comp_amount, MAX_COMP_AMOUNT);
         assert_eq!(s.limiter_ceiling_db, 0.0);
         assert_eq!(s.delay_ms, MAX_DELAY_MS);
+    }
+
+    #[test]
+    fn one_knob_comp_boosts_quiet_speech_and_tames_peaks() {
+        let fx = OutputFx::new();
+        fx.set(OutputFxSettings {
+            comp_amount: 6.0,
+            limiter: true,
+            limiter_ceiling_db: -0.5,
+            ..Default::default()
+        });
+        let mut chain = OutputFxChain::new(RATE);
+        let quiet = sine(1000.0, 0.05, 9600);
+        let mut quiet_out = quiet;
+        chain.process(&fx, &mut quiet_out);
+        let quiet_peak = peak(&quiet_out);
+        assert!(
+            quiet_peak > 0.08,
+            "expected quiet speech to be boosted above 0.05, got {quiet_peak}"
+        );
+
+        let loud = sine(1000.0, 0.9, 9600);
+        let mut loud_out = loud;
+        chain.process(&fx, &mut loud_out);
+        let loud_peak = peak(&loud_out);
+        assert!(
+            loud_peak <= 0.96,
+            "expected loud peaks to stay limited, got {loud_peak}"
+        );
     }
 }
