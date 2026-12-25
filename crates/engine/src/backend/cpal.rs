@@ -7,7 +7,7 @@ use ::cpal::{
 
 use super::{
     AudioBackend, BackendError, DeviceInfo, ErrorCallback, InputCallback, OutputCallback,
-    StreamFormat,
+    OutputMode, StreamFormat,
 };
 
 /// Frames converted per step between device samples and `f32`.
@@ -18,9 +18,11 @@ const CONVERT_FRAMES: usize = 1024;
 /// program plays audio (Windows only).
 pub const PROGRAM_PREFIX: &str = "app:";
 
-/// A device stream, or on Windows a program recording.
+/// A device stream, or on Windows a program recording or exclusive output.
 pub enum CpalStream {
     Device(Stream),
+    #[cfg(windows)]
+    Exclusive(crate::backend::wasapi_exclusive::ExclusiveOutputStream),
     /// The soundboard input, see [`crate::soundboard`].
     Sound(crate::soundboard::SoundStream),
     /// Audio from another computer, see [`crate::net`].
@@ -158,7 +160,12 @@ impl AudioBackend for CpalBackend {
         })
     }
 
-    fn output_format(&self, id: &str) -> Result<StreamFormat, BackendError> {
+    fn output_format(&self, id: &str, mode: OutputMode) -> Result<StreamFormat, BackendError> {
+        #[cfg(windows)]
+        if mode == OutputMode::Exclusive {
+            return crate::backend::wasapi_exclusive::device_format(id);
+        }
+        let _ = mode;
         let c = self.device(id)?.default_output_config().map_err(err)?;
         Ok(StreamFormat {
             sample_rate: c.sample_rate(),
@@ -206,9 +213,18 @@ impl AudioBackend for CpalBackend {
         &self,
         id: &str,
         format: StreamFormat,
+        mode: OutputMode,
         data: OutputCallback,
         error: ErrorCallback,
     ) -> Result<CpalStream, BackendError> {
+        #[cfg(windows)]
+        if mode == OutputMode::Exclusive {
+            return crate::backend::wasapi_exclusive::ExclusiveOutputStream::open(
+                id, format, data, error,
+            )
+            .map(CpalStream::Exclusive);
+        }
+        let _ = mode;
         let device = self.device(id)?;
         let sample_format = device.default_output_config().map_err(err)?.sample_format();
         let stream = match sample_format {

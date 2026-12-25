@@ -22,6 +22,8 @@ use crate::BUS_CHANNELS;
 const MAX_BLOCK_FRAMES: usize = 1024;
 /// Capacity of the command and garbage queues of each node.
 const QUEUE_LEN: usize = 64;
+/// Micro fade-in duration on stream open/reconnect to prevent clicks/pops.
+const FADE_IN_S: f32 = 0.005;
 
 /// Input end of a lane.
 pub type LaneInput = (Producer<f32>, Arc<LaneStats>);
@@ -260,6 +262,8 @@ pub struct OutputNode {
     fx: Option<(Arc<OutputFx>, OutputFxChain)>,
     recorder: Option<Recorder>,
     mix: Vec<f32>,
+    fade_in_pos: u32,
+    fade_in_len: u32,
     queues: Queues<OutputCommand>,
 }
 
@@ -281,6 +285,8 @@ impl OutputNode {
                 fx: None,
                 recorder: None,
                 mix: vec![0.0; MAX_BLOCK_FRAMES * BUS_CHANNELS],
+                fade_in_pos: 0,
+                fade_in_len: 0,
                 queues,
             },
             handle,
@@ -290,6 +296,7 @@ impl OutputNode {
     /// Attaches output bus DSP (6-band parametric EQ, limiter, sync delay).
     pub fn with_fx(mut self, fx: Arc<OutputFx>, sample_rate: u32) -> Self {
         self.fx = Some((fx, OutputFxChain::new(sample_rate)));
+        self.fade_in_len = ((sample_rate as f32 * FADE_IN_S).round() as u32).max(1);
         self
     }
 
@@ -330,6 +337,18 @@ impl OutputNode {
             }
             if let Some((fx, chain)) = &mut self.fx {
                 chain.process(fx, mix);
+            }
+            if self.fade_in_pos < self.fade_in_len {
+                let len = self.fade_in_len as f32;
+                for frame in mix.chunks_exact_mut(BUS_CHANNELS) {
+                    if self.fade_in_pos >= self.fade_in_len {
+                        break;
+                    }
+                    let g = self.fade_in_pos as f32 / len;
+                    frame[0] *= g;
+                    frame[1] *= g;
+                    self.fade_in_pos += 1;
+                }
             }
             self.meter.update(mix);
             if let Some(recorder) = &self.recorder {
@@ -376,6 +395,7 @@ mod tests {
                 input_rate: in_rate,
                 output_rate: out_rate,
                 target_ms,
+                hq_drift: false,
             },
             Arc::clone(&stats),
         );
@@ -573,6 +593,7 @@ mod tests {
             input_rate: 48_000,
             output_rate: 48_000,
             target_ms: 10,
+            hq_drift: false,
         };
         let stats = Arc::new(LaneStats::default());
         let (_p1, l1) = lane(spec, Arc::clone(&stats));

@@ -9,8 +9,10 @@
 - [x] GUI controls: extended input FX dialog, new output FX dialog, output strip `FX` / `REC` buttons (`crates/gui/src/`)
 - [x] Multitrack per-input recording (post-FX) and extra export formats (WAV 32f/24/16, AIFF 16/24)
 - [x] English-only UI (`lang.rs`, `i18n.rs`, `dialogs.rs`, `main.rs`, `files.rs`, `audio.rs`)
+- [x] Stage 2 Audio Quality: `Biquad` `f64`, optional HQ Drift Resampling (256-tap Sinc, default OFF), Windows WASAPI Exclusive output with Option A Shared Mode fallback, and hardened zero-glitch hot-plug / sleep-wake reconnect
 
 ## Open / Next Steps
+- [ ] Manual Windows hardware verification for Stage 2: Exclusive toggle on USB DAC, fallback warning when device is locked/Bluetooth, USB unplug/replug, and Sleep/Wake recovery
 - [ ] Add UI setting to pick a persistent default `record_dir` folder (currently asks every time unless set in `config.toml`)
 - [ ] Optional: per-output EQ presets (Flat, Bass Boost, Voice, Late Night)
 - [ ] Optional: MP3 export (requires an external/pure-Rust MP3 encoder crate)

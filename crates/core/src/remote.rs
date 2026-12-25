@@ -741,6 +741,7 @@ mod tests {
                 master: Default::default(),
                 release_secs: 30,
                 fx: Default::default(),
+                exclusive: false,
             }],
             gains: vec![],
             presets: vec![],
@@ -749,6 +750,7 @@ mod tests {
             sounds: Vec::new(),
             record_dir: String::new(),
             record_format: Default::default(),
+            hq_drift: false,
         }
         .normalized();
         let json = serde_json::to_value(Push::State(&State::of(&config))).unwrap();

@@ -5,7 +5,6 @@
 //! [`FxChain`] runs inside the input callback and picks up changes without
 //! allocating or locking.
 
-use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use nnnoiseless::DenoiseState;
@@ -279,16 +278,17 @@ impl InputFx {
     }
 }
 
-/// Second-order IIR filter (RBJ cookbook), transposed direct form II.
+/// Second-order IIR filter (RBJ cookbook), transposed direct form II with
+/// `f64` coefficients and state for high precision at low frequencies / high Q.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
     /// Filter state per channel.
-    z: [[f32; 2]; 2],
+    z: [[f64; 2]; 2],
 }
 
 impl Biquad {
@@ -303,7 +303,7 @@ impl Biquad {
 
     /// Builds from unnormalised coefficients, keeping the channel state so a
     /// settings change does not click.
-    fn with(self, b: [f32; 3], a: [f32; 3]) -> Self {
+    fn with(self, b: [f64; 3], a: [f64; 3]) -> Self {
         Self {
             b0: b[0] / a[0],
             b1: b[1] / a[0],
@@ -315,7 +315,7 @@ impl Biquad {
     }
 
     pub(crate) fn highpass(self, rate: f32, hz: f32) -> Self {
-        let (cos, alpha) = Self::omega(rate, hz, std::f32::consts::FRAC_1_SQRT_2);
+        let (cos, alpha) = Self::omega(rate as f64, hz as f64, std::f64::consts::FRAC_1_SQRT_2);
         self.with(
             [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0],
             [1.0 + alpha, -2.0 * cos, 1.0 - alpha],
@@ -327,8 +327,8 @@ impl Biquad {
     }
 
     pub(crate) fn peak_q(self, rate: f32, hz: f32, db: f32, q: f32) -> Self {
-        let a = 10f32.powf(db / 40.0);
-        let (cos, alpha) = Self::omega(rate, hz, q.max(0.1));
+        let a = 10f64.powf(db as f64 / 40.0);
+        let (cos, alpha) = Self::omega(rate as f64, hz as f64, (q as f64).max(0.1));
         self.with(
             [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
             [1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a],
@@ -336,8 +336,8 @@ impl Biquad {
     }
 
     pub(crate) fn shelf(self, rate: f32, hz: f32, db: f32, high: bool) -> Self {
-        let a = 10f32.powf(db / 40.0);
-        let (cos, alpha) = Self::omega(rate, hz, std::f32::consts::FRAC_1_SQRT_2);
+        let a = 10f64.powf(db as f64 / 40.0);
+        let (cos, alpha) = Self::omega(rate as f64, hz as f64, std::f64::consts::FRAC_1_SQRT_2);
         let s = 2.0 * a.sqrt() * alpha;
         let (ap, am) = (a + 1.0, a - 1.0);
         if high {
@@ -363,18 +363,28 @@ impl Biquad {
 
     /// cos(w0) and alpha for corner `hz` and quality `q`. Corners above
     /// Nyquist are pulled just below it.
-    fn omega(rate: f32, hz: f32, q: f32) -> (f32, f32) {
-        let w0 = 2.0 * PI * hz.min(rate * 0.45) / rate;
+    fn omega(rate: f64, hz: f64, q: f64) -> (f64, f64) {
+        let w0 = 2.0 * std::f64::consts::PI * hz.min(rate * 0.45) / rate;
         (w0.cos(), w0.sin() / (2.0 * q))
     }
 
     #[inline]
     pub(crate) fn run(&mut self, ch: usize, x: f32) -> f32 {
+        let x = x as f64;
         let z = &mut self.z[ch];
         let y = self.b0 * x + z[0];
-        z[0] = self.b1 * x - self.a1 * y + z[1];
-        z[1] = self.b2 * x - self.a2 * y;
-        y
+        let mut z0 = self.b1 * x - self.a1 * y + z[1];
+        let mut z1 = self.b2 * x - self.a2 * y;
+        // Flush denormals to zero to avoid CPU spikes during silence.
+        if z0.abs() < 1e-30 {
+            z0 = 0.0;
+        }
+        if z1.abs() < 1e-30 {
+            z1 = 0.0;
+        }
+        z[0] = z0;
+        z[1] = z1;
+        y as f32
     }
 }
 
@@ -1018,6 +1028,7 @@ impl FxChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
 
     const RATE: u32 = 48_000;
 
@@ -1376,5 +1387,26 @@ mod tests {
         );
         assert!(right[100].abs() < 1e-5);
         assert!(right[101] != 0.0);
+    }
+
+    #[test]
+    fn biquad_f64_low_freq_high_q_is_stable_and_flushes_denormals() {
+        let mut f = Biquad::IDENTITY.peak_q(48_000.0, 20.0, 12.0, 10.0);
+        // Feed an impulse, then long silence.
+        let y0 = f.run(0, 1.0);
+        assert!(y0.is_finite());
+        let mut max_abs = y0.abs();
+        for _ in 0..96_000 {
+            let y = f.run(0, 0.0);
+            assert!(y.is_finite(), "non-finite biquad output: {y}");
+            max_abs = max_abs.max(y.abs());
+        }
+        assert!(max_abs < 10.0, "filter blew up: max_abs={max_abs}");
+        // After 2 seconds of silence, a 20 Hz Q=10 filter has decayed deeply.
+        assert!(f.z[0][0].abs() < 1e-5 && f.z[0][1].abs() < 1e-5);
+        // Sub-denormal state flushes straight to zero.
+        f.z[0] = [1e-32, -1e-32];
+        assert_eq!(f.run(0, 0.0), 1e-32f32);
+        assert_eq!(f.z[0], [0.0, 0.0]);
     }
 }

@@ -126,6 +126,12 @@ pub struct UiDevice {
     /// Outputs only: closed while nothing plays for them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub released: bool,
+    /// Outputs only: configured to request WASAPI Exclusive Mode.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive: bool,
+    /// Outputs only: currently running in WASAPI Exclusive Mode.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive_active: bool,
     /// Inputs only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fx: Option<Fx>,
@@ -222,8 +228,10 @@ fn build(config: &Config, skip: Option<&str>) -> Option<Engine<CpalBackend>> {
                 buffer_ms: o.buffer_ms,
                 release_after: (o.release_secs > 0)
                     .then(|| Duration::from_secs(o.release_secs.into())),
+                exclusive: o.exclusive,
             })
             .collect(),
+        hq_drift: config.hq_drift,
     };
     // Needs at least one input and one output; the UI then offers setup.
     let engine = Engine::new(CpalBackend::new(), engine_config).ok()?;
@@ -258,6 +266,8 @@ fn apply_gains(engine: &Engine<CpalBackend>, config: &Config) {
 const DEVICE_IN_USE: &str = "-2004287478";
 /// WASAPI's "device invalidated" (AUDCLNT_E_DEVICE_INVALIDATED).
 const DEVICE_INVALIDATED: &str = "-2004287484";
+/// WASAPI's "exclusive mode not allowed" (AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED).
+const EXCLUSIVE_NOT_ALLOWED: &str = "-2004287474";
 
 /// The cause of a failed connection in words a user can act on. `cable`:
 /// the device is a virtual cable, where the Bluetooth hint does not apply.
@@ -289,6 +299,11 @@ fn explain(error: &str, cable: bool) -> String {
         tr(
             "Das Gerät wurde gerade umgestellt oder entfernt. Faderust versucht es weiter.",
             "The device was just changed or removed. Faderust keeps trying.",
+        )
+    } else if error.contains(EXCLUSIVE_NOT_ALLOWED) {
+        tr(
+            "Exklusivmodus ist für dieses Gerät in Windows deaktiviert. Aktiviere in den Windows-Soundeinstellungen unter Eigenschaften → Erweitert „Anwendungen haben alleinige Kontrolle über das Gerät“.",
+            "Exclusive mode is disabled for this device in Windows. Enable “Allow applications to take exclusive control of this device” in Windows Sound settings → Properties → Advanced.",
         )
     } else {
         format!(
@@ -361,6 +376,22 @@ impl Notices {
                 self.released.insert(*slot);
                 None
             }
+            EngineEvent::ExclusiveFallback { slot, error } => {
+                let pattern = config.outputs.get(*slot).map(|e| &e.device);
+                let cable = pattern.is_some_and(|d| faderust_engine::apps::is_virtual_cable(d));
+                Some(Notice {
+                    level: "warn",
+                    text: format!(
+                        "{} {}",
+                        tr(
+                            "„{}“: Exklusivmodus nicht möglich, nutze vorübergehend Shared Mode.",
+                            "“{}”: Exclusive mode unavailable, temporarily falling back to Shared Mode."
+                        )
+                        .replace("{}", &label(&Direction::Output, *slot)),
+                        explain(error, cable)
+                    ),
+                })
+            }
             EngineEvent::ConnectFailed { dir, slot, error } => {
                 let previous = self.failing.insert(key(dir, *slot), error.clone());
                 let pattern = match dir {
@@ -404,6 +435,12 @@ fn run(
     let mut last_maintain: Option<Instant> = None;
     let mut last_emit = Instant::now();
     let mut last_round = SystemTime::now();
+    #[cfg(windows)]
+    let mut last_resume_epoch = faderust_engine::apps::power::resume_epoch();
+    #[cfg(windows)]
+    let hotplug = faderust_engine::backend::hotplug::global();
+    #[cfg(windows)]
+    faderust_engine::apps::power::watch_power();
     let mut level_delay = LevelDelay::default();
     let mut last_visible_check = Instant::now();
     let mut visible = true;
@@ -824,7 +861,17 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        let slept = last_round.elapsed().is_ok_and(|gap| gap >= RESUME_GAP);
+        let wall_slept = last_round.elapsed().is_ok_and(|gap| gap >= RESUME_GAP);
+        #[cfg(windows)]
+        let event_slept = {
+            let epoch = faderust_engine::apps::power::resume_epoch();
+            let woke = epoch != last_resume_epoch;
+            last_resume_epoch = epoch;
+            woke
+        };
+        #[cfg(not(windows))]
+        let event_slept = false;
+        let slept = wall_slept || event_slept;
         last_round = SystemTime::now();
         if slept && engine.is_some() {
             log::write("resumed from sleep, rebuilding the engine");
@@ -850,7 +897,13 @@ fn run(
             if !events.is_empty() && log::debug() {
                 log::write(&format!("wake took {} ms", woke_at.elapsed().as_millis()));
             }
-            let maintained = last_maintain.is_none_or(|t| t.elapsed() >= MAINTAIN_EVERY);
+            #[cfg(windows)]
+            let device_changed =
+                hotplug.is_some_and(|w| w.take_changed_after(Duration::from_millis(250)));
+            #[cfg(not(windows))]
+            let device_changed = false;
+            let maintained =
+                device_changed || last_maintain.is_none_or(|t| t.elapsed() >= MAINTAIN_EVERY);
             if maintained {
                 watch.enter(MAINTAINING);
                 let started = Instant::now();
@@ -1449,6 +1502,8 @@ fn device(
         level_db,
         buffer_ms,
         released: false,
+        exclusive: false,
+        exclusive_active: false,
         fx: None,
         duck: None,
         master: None,
@@ -1493,6 +1548,10 @@ fn snapshot(config: &Config, engine: Option<&Engine<CpalBackend>>) -> UiState {
                 .map(|e| e.output_recorder(o));
             UiDevice {
                 released: engine.is_some_and(|e| e.is_released(o)),
+                exclusive: c.exclusive,
+                exclusive_active: engine
+                    .and_then(|e| e.outputs().get(o))
+                    .is_some_and(|s| s.exclusive_active),
                 master: Some(c.master),
                 out_fx: Some(c.fx),
                 recording: rec.is_some_and(|r| r.is_recording()),
@@ -1556,6 +1615,8 @@ mod tests {
             level_db,
             buffer_ms,
             released: false,
+            exclusive: false,
+            exclusive_active: false,
             fx: None,
             duck: None,
             master: None,
@@ -1721,6 +1782,7 @@ mod tests {
             master: Default::default(),
             release_secs: 30,
             fx: Default::default(),
+            exclusive: false,
         });
         config.gains = vec![vec![Gain {
             db: -6.0,
@@ -1829,8 +1891,8 @@ mod tests {
     #[test]
     fn explains_a_device_held_by_another_program() {
         let error = "Failed to initialize audio client: OS Error -2004287478 (FormatMessageW() returned error 317) (os error -2004287478)";
-        assert!(explain(error, false).contains("Headset-Mikro"));
-        assert!(explain(error, true).contains("Windows-Audio"));
+        assert!(explain(error, false).contains("headset microphone"));
+        assert!(explain(error, true).contains("Windows Audio"));
         assert!(explain("something else", false).starts_with("something else."));
     }
 

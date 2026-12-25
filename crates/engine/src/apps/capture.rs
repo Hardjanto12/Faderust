@@ -9,10 +9,10 @@
 
 use std::mem::{size_of, ManuallyDrop};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows::core::{implement, Interface, Ref, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -33,19 +33,13 @@ use windows::Win32::System::Com::BLOB;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Power::{
-    PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
-};
 use windows::Win32::System::Threading::{
     CreateEventW, OpenProcess, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::System::Variant::VT_BLOB;
-use windows::Win32::UI::WindowsAndMessaging::{
-    DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND,
-    PBT_APMSUSPEND,
-};
 
+use super::power::{going_to_sleep, watch_power, SleepGuard};
 use super::wasapi::{Com, WasapiRouter};
 use super::{capture_roots, AppAudio, AppRouter};
 use crate::backend::{ErrorCallback, InputCallback};
@@ -79,91 +73,6 @@ const WAKE_EVERY_MS: u32 = 200;
 const SLEPT_AFTER: Duration = Duration::from_secs(15);
 /// A recording that ran this long without taking Faderust down is trusted.
 const TRUSTED_AFTER: Duration = Duration::from_secs(5);
-
-/// How long the computer waits for the recordings to end when it goes to
-/// sleep (Windows gives a suspend callback a couple of seconds).
-const SLEEP_WAIT: Duration = Duration::from_millis(1500);
-/// A suspend notice counts for this long. Without a resume notice a stale
-/// flag would keep recordings from starting; the wall clock jumps over the
-/// time asleep, so it expires by itself.
-const SUSPEND_VALID_SECS: u64 = 60;
-
-/// Wall-clock second (Unix time) the computer started to go to sleep; 0 when it is not.
-static SUSPENDED_AT: AtomicU64 = AtomicU64::new(0);
-/// Recording threads that have not finished closing their clients.
-static RECORDING: AtomicUsize = AtomicUsize::new(0);
-
-fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |d| d.as_secs().max(1))
-}
-
-/// The computer is about to sleep: recordings end now, while Windows can
-/// still close them quickly. Closed after the sleep, a recording's client
-/// hangs for minutes while the audio service spins on all its threads.
-fn going_to_sleep() -> bool {
-    let at = SUSPENDED_AT.load(Ordering::SeqCst);
-    at != 0 && unix_secs().saturating_sub(at) < SUSPEND_VALID_SECS
-}
-
-/// Counts a recording thread until it has closed its clients.
-struct Counted;
-
-impl Counted {
-    fn new() -> Self {
-        RECORDING.fetch_add(1, Ordering::SeqCst);
-        Counted
-    }
-}
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        RECORDING.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Called by Windows when the computer goes to sleep or wakes up.
-unsafe extern "system" fn on_power(
-    _context: *const std::ffi::c_void,
-    kind: u32,
-    _setting: *const std::ffi::c_void,
-) -> u32 {
-    match kind {
-        PBT_APMSUSPEND => {
-            SUSPENDED_AT.store(unix_secs(), Ordering::SeqCst);
-            let started = Instant::now();
-            while RECORDING.load(Ordering::SeqCst) > 0 && started.elapsed() < SLEEP_WAIT {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL => {
-            SUSPENDED_AT.store(0, Ordering::SeqCst);
-        }
-        _ => {}
-    }
-    0
-}
-
-/// Asks Windows (once) to tell [`on_power`] about sleep and wake-up.
-fn watch_power() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        // Lives as long as the process.
-        let params = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
-            Callback: Some(on_power),
-            Context: std::ptr::null_mut(),
-        }));
-        let mut registration = std::ptr::null_mut();
-        let _ = unsafe {
-            PowerRegisterSuspendResumeNotification(
-                DEVICE_NOTIFY_CALLBACK,
-                HANDLE((params as *mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS).cast()),
-                &mut registration,
-            )
-        };
-    });
-}
 
 /// `WAVE_FORMAT_IEEE_FLOAT` from mmreg.h.
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -369,7 +278,7 @@ pub fn open(
         .name(format!("capture {exe}"))
         .spawn(move || {
             // Counted until the clients are closed (declared first: dropped last).
-            let _counted = Counted::new();
+            let _counted = SleepGuard::new();
             // A panic here must not take the engine with it.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match Recorder::new(&exe_owned, &roots) {

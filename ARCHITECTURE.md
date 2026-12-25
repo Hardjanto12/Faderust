@@ -41,3 +41,14 @@ Input device / App / Net
   - `Dialog::Fx(input)`: existing cards + Kompressor, Limiter, Reverb, Panorama (scrollable).
   - `Dialog::OutFx(output)`: 6-band parametric EQ, Limiter, Sync-Delay, and Aufnahme (Record/Stop).
   - Desk output strips: `FX` and `REC` / `STOP` buttons (native Windows save dialog via `files::wav_save_path`).
+
+## Audio Quality, Exclusive Mode & Reconnect (Stage 2)
+- **Biquad `f64` (`crates/engine/src/fx.rs`)**: All input/output EQ filters use `f64` coefficients and transposed direct form II state with denormal flushing (`< 1e-30`).
+- **HQ Drift Resampling (`crates/engine/src/lane.rs`)**: Optional `hq_drift` flag (`false` by default in `Config`) switches same-rate drift correction from Septic polynomial to 256-tap `Sinc` (`Blackman2`, oversampling 256, `Cubic`).
+- **WASAPI Exclusive Output (`crates/engine/src/backend/wasapi_exclusive.rs`)**:
+  - Event-driven native `IAudioClient` / `IAudioRenderClient` with automatic format negotiation (`F32` → `I24In32` → `I32` → `I24Packed` → `I16`), `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` alignment retry, MMCSS `"Pro Audio"` thread boost, and ~5 ms fade-out on stop/suspend.
+  - **Auto-fallback (Option A)** in `Engine::connect_output`: if Exclusive mode fails to open, the slot automatically falls back to Shared Mode with an `ExclusiveFallback` warning notice (`SlotState::exclusive_active == false`) and retries Exclusive on the next hotplug, wake, release/reopen, or reconfigure.
+- **Zero-Glitch Reconnect**:
+  - Shared Windows suspend/resume hook (`crates/engine/src/apps/power.rs`) with `SleepGuard` and `resume_epoch()` so both process loopback captures and Exclusive outputs close before sleep and rebuild immediately on wake.
+  - Debounced `IMMNotificationClient` hot-plug watcher (`crates/engine/src/backend/hotplug.rs`) triggers `Engine::maintain()` ~250 ms after device changes.
+  - ~5 ms micro fade-in in `OutputNode` on stream open/reconnect prevents clicks/pops.

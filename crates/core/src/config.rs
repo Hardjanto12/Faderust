@@ -269,6 +269,10 @@ pub struct OutputEntry {
     /// Per-output processing: 6-band EQ, limiter, sync delay.
     #[serde(default)]
     pub fx: OutputFx,
+    /// Open this output in WASAPI Exclusive Mode (auto-falls back to Shared Mode
+    /// if Exclusive cannot be opened).
+    #[serde(default)]
+    pub exclusive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -376,6 +380,9 @@ pub struct Config {
     /// File format used for new output & multitrack recordings.
     #[serde(default)]
     pub record_format: RecordFormat,
+    /// Use full 256-tap Sinc resampling for same-rate drift correction.
+    #[serde(default)]
+    pub hq_drift: bool,
 }
 
 /// One button of the soundboard.
@@ -543,6 +550,7 @@ mod tests {
                     master: Default::default(),
                     release_secs: 30,
                     fx: OutputFx::default(),
+                    exclusive: false,
                 },
                 OutputEntry {
                     label: "Kopfhörer".into(),
@@ -551,6 +559,7 @@ mod tests {
                     master: Default::default(),
                     release_secs: 30,
                     fx: OutputFx::default(),
+                    exclusive: false,
                 },
             ],
             gains: vec![],
@@ -560,6 +569,7 @@ mod tests {
             sounds: Vec::new(),
             record_dir: String::new(),
             record_format: RecordFormat::default(),
+            hq_drift: false,
         }
         .normalized()
     }

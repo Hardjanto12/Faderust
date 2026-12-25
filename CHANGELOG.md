@@ -4,6 +4,20 @@ All notable changes on this fork are recorded here (append-only).
 
 ## [Unreleased] — branch `feat/dsp-and-recorder`
 
+### Added (Stage 2: Audio Quality, WASAPI Exclusive & Zero-Glitch Reconnect)
+- **`crates/engine/src/fx.rs`**: Upgraded `Biquad` coefficients and TDF-II state to `f64` with denormal flushing (`< 1e-30`) for high-precision low-frequency/high-Q EQ; added `biquad_f64_low_freq_high_q_is_stable_and_flushes_denormals` test.
+- **`crates/engine/src/lane.rs`**, **`engine.rs`**: Added optional `hq_drift` flag (default `false`) to `LaneSpec` / `EngineConfig` to use 256-tap Sinc resampling for same-rate drift correction; added `hq_drift_keeps_the_top_octave_flat` test.
+- **`crates/engine/src/apps/power.rs`**, **`apps.rs`**, **`apps/capture.rs`**: Extracted shared Windows suspend/resume notification hook (`PowerRegisterSuspendResumeNotification`) with `SleepGuard`, `going_to_sleep()`, and `resume_epoch()`.
+- **`crates/engine/src/backend/hotplug.rs`**: Added debounced `IMMNotificationClient` endpoint watcher to trigger `Engine::maintain()` promptly on USB/audio hot-plug.
+- **`crates/engine/src/node.rs`**: Added ~5 ms linear micro fade-in on `OutputNode` stream open/reconnect to prevent clicks/pops.
+- **`crates/engine/src/backend/wasapi_exclusive.rs`**, **`backend.rs`**, **`backend/cpal.rs`**: Added event-driven Windows WASAPI Exclusive output stream (`F32` / `I24In32` / `I32` / `I24Packed` / `I16` negotiation, buffer alignment retry, MMCSS `"Pro Audio"` boost, `SleepGuard` + fade-out on suspend/stop, strict fatal error reporting) and `OutputMode` enum. Added PCM encoding/clamping unit test.
+- **`crates/engine/src/engine.rs`**: Added `OutputConfig::exclusive`, `SlotState::exclusive_active`, `EngineEvent::ExclusiveFallback`, Option A auto-fallback to Shared Mode when Exclusive fails to open, and unit test `exclusive_output_falls_back_to_shared_and_retries_on_reconnect`.
+- **`crates/core/src/config.rs`**, **`audio.rs`**, **`state.rs`**, **`remote.rs`**, **`crates/engine/examples/mixer.rs`**: Persisted `outputs[].exclusive` and `hqDrift` (both default `false`), wired `hotplug` watcher and `power::resume_epoch()` into `audio::run()`, added `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED` diagnostic message, and exposed `exclusive` / `exclusive_active` in `UiDevice`.
+- **`crates/gui/src/main.rs`**, **`dialogs.rs`**: Added per-output `Exclusive (WASAPI)` checkbox, global `Audio Quality` card with `HQ Drift Resampling (256-tap Sinc)` checkbox, and `EXCL` / `EXCL→Shared` status prefix on output strip notes (`[EXCL]` / `[EXCL->shared]` in OpenCode themes). Updated dialog `card()` and `hint()` helpers to follow `is_opencode()` (`0px` sharp border radius and `MONO` typography).
+
+### Fixed (Legacy German Test Assertions in `faderust-core`)
+- **`crates/core/src/audio.rs`**, **`selftest.rs`**, **`state.rs`**: Updated 7 unit test assertions from German strings to English (`"headset microphone"` / `"Windows Audio"`, `"Buffer"` / `"Feedback"` / `"Configuration"` / `"Remote control"` / `"Devices"`, `"Configuration not saved"`, `"The audio engine is not running"`). All **236** workspace tests now pass.
+
 ### Fixed (Remaining Untranslated German GUI Labels)
 - **`crates/gui/src/main.rs`**: Replaced raw Matrix labels `"Programm"`/`"Gerät"` with `"Program"`/`"Device"`.
 - **`crates/gui/src/dialogs.rs`**: Replaced raw German labels `"Stärke"` → `"Strength"`, `"Auslöser"` → `"Trigger"`, and the Faderust Cable notice text with English.

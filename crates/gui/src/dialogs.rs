@@ -65,28 +65,27 @@ fn card<'a>(
     title: impl Into<String>,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    container(
-        column![
-            text(tr(&title.into()).to_uppercase())
-                .size(12)
-                .font(BOLD)
-                .color(muted_color()),
-            content.into()
-        ]
-        .spacing(10),
-    )
-    .padding(14)
-    .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(card_bg())),
-        border: Border {
-            color: border(),
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..container::Style::default()
-    })
-    .into()
+    let mut heading = text(tr(&title.into()).to_uppercase())
+        .size(12)
+        .color(muted_color());
+    if is_opencode() {
+        heading = heading.font(MONO);
+    } else {
+        heading = heading.font(BOLD);
+    }
+    container(column![heading, content.into()].spacing(10))
+        .padding(14)
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(card_bg())),
+            border: Border {
+                color: border(),
+                width: 1.0,
+                radius: if is_opencode() { 0.0 } else { 4.0 }.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 /// One column of cards; the portions set how wide it is next to the others.
@@ -152,7 +151,12 @@ fn opts<'a>(items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
 }
 
 fn hint(label: impl Into<String>) -> Element<'static, Message> {
-    text(label.into()).size(12).color(muted_color()).into()
+    let t = text(label.into()).size(12).color(muted_color());
+    if is_opencode() {
+        t.font(MONO).into()
+    } else {
+        t.into()
+    }
 }
 
 fn btn(label: impl Into<String>, msg: Message, primary: bool) -> Element<'static, Message> {
@@ -2592,6 +2596,9 @@ fn settings(app: &App) -> Element<'_, Message> {
                 ]
                 .spacing(8)
                 .align_y(Vertical::Center),
+                check(output.exclusive)
+                    .label("Exclusive (WASAPI)")
+                    .on_toggle(move |v| edit(Edit::OutExclusive(o, v))),
             ]
             .spacing(6),
         );
@@ -2673,6 +2680,16 @@ fn settings(app: &App) -> Element<'_, Message> {
             col.into()
         }
     };
+    let audio_quality_card = card(
+        "Audio Quality",
+        column![
+            check(draft.hq_drift)
+                .label("HQ Drift Resampling (256-tap Sinc)")
+                .on_toggle(|v| edit(Edit::HqDrift(v))),
+            hint("Uses full Sinc resampling even when input and output sample rates match, eliminating the ~-1.4 dB roll-off at 18 kHz under clock drift (uses slightly more CPU)."),
+        ]
+        .spacing(8),
+    );
     let debug_card = {
         let mut c = column![
             check(app.prefs.debug)
@@ -2850,7 +2867,7 @@ fn settings(app: &App) -> Element<'_, Message> {
         .into(),
         2 => row![
             cards(1, vec![start_card, hide_card, help_card]),
-            cards(1, vec![test_card, debug_card]),
+            cards(1, vec![audio_quality_card, test_card, debug_card]),
         ]
         .spacing(12)
         .align_y(Vertical::Top)

@@ -597,6 +597,8 @@ pub enum Edit {
     OutDevice(usize, String),
     OutBuffer(usize, String),
     OutRelease(usize, u32),
+    OutExclusive(usize, bool),
+    HqDrift(bool),
     OutAdd,
     MicAdd,
     /// Park the program on a quiet cable, then record it: (program, label, pids, cable id).
@@ -2234,7 +2236,22 @@ impl App {
             let note = if d.released {
                 "Freigegeben".to_string()
             } else {
-                d.device_name.clone().unwrap_or_else(|| d.device.clone())
+                let base = d.device_name.clone().unwrap_or_else(|| d.device.clone());
+                if d.exclusive && d.exclusive_active {
+                    if is_opencode() {
+                        format!("[EXCL] {base}")
+                    } else {
+                        format!("EXCL · {base}")
+                    }
+                } else if d.exclusive {
+                    if is_opencode() {
+                        format!("[EXCL->shared] {base}")
+                    } else {
+                        format!("EXCL→Shared · {base}")
+                    }
+                } else {
+                    base
+                }
             };
             if m.label != d.label || m.db != master.db || m.muted != master.muted || m.note != note
             {
@@ -3253,6 +3270,14 @@ impl App {
                     x.release_secs = secs;
                 }
             }),
+            Edit::OutExclusive(o, on) => self.draft_edit(|c| {
+                if let Some(x) = c.outputs.get_mut(o) {
+                    x.exclusive = on;
+                }
+            }),
+            Edit::HqDrift(on) => self.draft_edit(|c| {
+                c.hq_drift = on;
+            }),
             Edit::OutAdd => {
                 let device = self.devs.outputs.first().map(|d| d.name.clone());
                 if let Some(device) = device {
@@ -3265,6 +3290,7 @@ impl App {
                             master: Default::default(),
                             release_secs: 30,
                             fx: Default::default(),
+                            exclusive: false,
                         });
                         for row in c
                             .gains
@@ -3291,6 +3317,7 @@ impl App {
                             master: Default::default(),
                             release_secs: 30,
                             fx: Default::default(),
+                            exclusive: false,
                         });
                         // The first input (usually the microphone) at 0 dB, the rest muted.
                         for row in c

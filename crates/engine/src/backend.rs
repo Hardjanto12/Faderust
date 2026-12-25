@@ -4,6 +4,20 @@ use std::fmt;
 
 #[cfg(feature = "cpal")]
 pub mod cpal;
+#[cfg(windows)]
+pub mod hotplug;
+#[cfg(all(windows, feature = "cpal"))]
+pub mod wasapi_exclusive;
+
+/// How an output device stream is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputMode {
+    /// OS mixer (WASAPI Shared Mode on Windows).
+    #[default]
+    Shared,
+    /// Exclusive hardware access (WASAPI Exclusive Mode on Windows).
+    Exclusive,
+}
 
 /// A device as listed by a backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +65,7 @@ pub trait AudioBackend {
 
     /// Format the device runs with natively (shared mode mix format).
     fn input_format(&self, id: &str) -> Result<StreamFormat, BackendError>;
-    fn output_format(&self, id: &str) -> Result<StreamFormat, BackendError>;
+    fn output_format(&self, id: &str, mode: OutputMode) -> Result<StreamFormat, BackendError>;
 
     fn open_input(
         &self,
@@ -65,6 +79,7 @@ pub trait AudioBackend {
         &self,
         id: &str,
         format: StreamFormat,
+        mode: OutputMode,
         data: OutputCallback,
         error: ErrorCallback,
     ) -> Result<Self::Stream, BackendError>;

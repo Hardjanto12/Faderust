@@ -13,6 +13,8 @@ pub mod capture;
 pub mod icon;
 pub mod png;
 #[cfg(windows)]
+pub mod power;
+#[cfg(windows)]
 pub mod wasapi;
 
 use std::fmt;

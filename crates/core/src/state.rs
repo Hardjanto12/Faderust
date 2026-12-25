@@ -496,6 +496,7 @@ pub fn initial_config() -> Config {
                 master: Default::default(),
                 release_secs: 30,
                 fx: Default::default(),
+                exclusive: false,
             })
             .into_iter()
             .collect(),
@@ -506,6 +507,7 @@ pub fn initial_config() -> Config {
         sounds: Vec::new(),
         record_dir: String::new(),
         record_format: Default::default(),
+        hq_drift: false,
     }
     .normalized()
 }
@@ -727,6 +729,7 @@ mod tests {
                 master: Default::default(),
                 release_secs: 30,
                 fx: Default::default(),
+                exclusive: false,
             }],
             gains: vec![],
             presets: vec![],
@@ -735,6 +738,7 @@ mod tests {
             sounds: Vec::new(),
             record_dir: String::new(),
             record_format: Default::default(),
+            hq_drift: false,
         }
         .normalized()
     }
@@ -831,7 +835,7 @@ mod tests {
             true
         })
         .unwrap_err();
-        assert!(err.starts_with("Konfiguration nicht gespeichert"), "{err}");
+        assert!(err.starts_with("Configuration not saved"), "{err}");
         assert_eq!(state.config.lock().unwrap().presets.len(), 1);
         let _ = std::fs::remove_file(&dir);
     }
@@ -845,7 +849,7 @@ mod tests {
         drop(rx);
         assert_eq!(
             send(&state, Command::Reconfigure).unwrap_err(),
-            "Audio-Engine läuft nicht"
+            "The audio engine is not running"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
