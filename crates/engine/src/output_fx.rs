@@ -269,7 +269,7 @@ pub struct OutputFxChain {
     bands: [Biquad; EQ_BANDS],
     comp: Compressor,
     limiter: Limiter,
-    delay: SyncDelay,
+    delay: Option<SyncDelay>,
 }
 
 impl OutputFxChain {
@@ -282,7 +282,7 @@ impl OutputFxChain {
             bands: [Biquad::IDENTITY; EQ_BANDS],
             comp: Compressor::new(rate),
             limiter: Limiter::new(rate),
-            delay: SyncDelay::new(rate),
+            delay: None,
         }
     }
 
@@ -306,7 +306,13 @@ impl OutputFxChain {
         self.comp
             .set(rate, threshold_db, ratio, 8.0, 160.0, makeup_db);
         self.limiter.set(s.limiter_ceiling_db);
-        self.delay.set_ms(rate, s.delay_ms);
+        if s.delay_ms > 0.0 {
+            self.delay
+                .get_or_insert_with(|| SyncDelay::new(rate))
+                .set_ms(rate, s.delay_ms);
+        } else {
+            self.delay = None;
+        }
     }
 
     /// Processes interleaved stereo output bus frames in place.
@@ -338,7 +344,9 @@ impl OutputFxChain {
         } else {
             self.limiter.reset();
         }
-        self.delay.run(frames);
+        if let Some(delay) = self.delay.as_mut() {
+            delay.run(frames);
+        }
     }
 }
 

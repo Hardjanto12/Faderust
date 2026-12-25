@@ -22,3 +22,9 @@ opt-level = 3
 opt-level = 3
 [profile.test.package.audioadapter-buffers]
 opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

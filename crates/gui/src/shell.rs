@@ -405,6 +405,9 @@ pub struct Prefs {
     pub osd_off: bool,
     /// A click on the tray icon opens the compact mixer next to it.
     pub tray_popup: bool,
+    /// Keep meters updating slowly (~5 FPS) while unfocused on a second monitor.
+    /// When false (default), unfocused windows freeze to reach 0% GPU idle.
+    pub unfocused_live_meters: bool,
 }
 
 /// "de" or "en", whichever the system uses.
@@ -526,6 +529,19 @@ pub mod tray {
         }
     }
 }
+
+/// Asks Windows to trim freed GUI pages from this process's working set
+/// after the main window is closed into the tray.
+#[cfg(windows)]
+pub fn trim_working_set() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_working_set() {}
 
 #[cfg(test)]
 mod style_tests {

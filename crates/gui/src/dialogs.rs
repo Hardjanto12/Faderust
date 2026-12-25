@@ -3132,6 +3132,12 @@ fn settings(app: &App) -> Element<'_, Message> {
                 app.prefs.soundboard,
                 |v| edit(Edit::Soundboard(v)),
             ),
+            opt(
+                "Keep meters live when unfocused (5 FPS)",
+                "Update meters slowly when unfocused on a second monitor. Off = 0% GPU when unfocused.",
+                app.prefs.unfocused_live_meters,
+                |v| edit(Edit::UnfocusedLiveMeters(v)),
+            ),
         ]),
     );
     let hide = HIDE_AFTER

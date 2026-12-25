@@ -4,6 +4,19 @@ All notable changes on this fork are recorded here (append-only).
 
 ## [Unreleased] — branch `feat/dsp-and-recorder`
 
+### Changed (Smart GPU Mode: Full GPU When Focused, 0% GPU When Unfocused or in Tray)
+- **`crates/gui/Cargo.toml`**: Restored default `wgpu` GPU backend in `iced` so fader glides (`11 ms` / ~90 FPS), knob rotations, and meters remain silky smooth when the window is open and focused.
+- **`crates/gui/src/shell.rs`**, **`dialogs.rs`**, **`main.rs`**: Added multi-window focus tracking (`focused_win`, `Message::Focused`, `is_render_active()`, `sync_active_render()`) and optional Settings toggle **`Keep meters live when unfocused (5 FPS)`** (`prefs.unfocused_live_meters`, default `false`).
+  - **Focused:** Full GPU rendering (`11/33/66 ms`), live 20 Hz snapshots, and `PollApps`.
+  - **Unfocused (default):** Frozen idle (`0%` GPU draw calls, `Host::visible() = false`, `PollApps` paused, `500 ms` tray tick).
+  - **Unfocused (toggle ON):** Slow `200 ms` (`5 FPS`) live meters for secondary monitors.
+  - **Tray (hidden):** `window::close` releases GPU swapchain/surface, clears `sound_cache`, calls `shell::trim_working_set()`, and stays at `0%` GPU / near-0% CPU.
+
+### Optimized (Stage 1: Low RAM & Background CPU Footprint)
+- **`Cargo.toml`**, **`crates/gui/Cargo.toml`**: Added `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`) and switched `iced` from default `wgpu` GPU backend to software 2D `tiny-skia` (`default-features = false`, `features = ["tiny-skia", "canvas", "tokio", "image", "fira-sans"]`) to eliminate DX12/Vulkan device, shader cache, and swapchain memory overhead.
+- **`crates/gui/src/shell.rs`**, **`main.rs`**: Switched `App::hide()` to destroy-on-hide (`window::close`), close any open dialog, evict `sound_cache`, and call Win32 `SetProcessWorkingSetSize` via `shell::trim_working_set()`; `App::show()` reopens the main window using saved `prefs.win` bounds. Slowed hidden `Frame` timer to `500 ms` with early-exit skipping meter/glide/sparkline work and paused `PollApps` while hidden.
+- **`crates/engine/src/fx.rs`**, **`output_fx.rs`**: Made heavy DSP buffers lazy (`Option<[Denoiser; 2]>`, `Option<Echo>`, `Option<Reverb>`, `Option<SyncDelay>`), allocating only when enabled and freeing when disabled without affecting audio quality or steady-state real-time safety.
+
 ### Added (Inline COMP / LIM Mini-Controls on Desk Output Strips)
 - **`crates/gui/src/widgets.rs`**: Added `compact: bool` (11-LED ring, crisp readout scaling for `40–44 px` mini knobs) and `on_reset: Option<Message>` (right-click or double-click reset) to `Knob` / `KnobState`.
 - **`crates/gui/src/main.rs`**: Added `Edit::OutLimiterReset(usize)` and `App::master_dynamics(o)` placing inline `COMP` and `LIM` mini rotary knobs directly below the `A1` chip and above the output fader on Desk output strips (responsive `44 px` full / `40 px` slim / hidden in Mini mode, synced with `Dialog::OutFx`).

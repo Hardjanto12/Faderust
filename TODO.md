@@ -12,6 +12,8 @@
 - [x] Stage 2 Audio Quality: `Biquad` `f64`, optional HQ Drift Resampling (256-tap Sinc, default OFF), Windows WASAPI Exclusive output with Option A Shared Mode fallback, and hardened zero-glitch hot-plug / sleep-wake reconnect
 - [x] Per-App Auto-Routing Rules (`group:<id>` multi-app capture, exe/pattern/active-game matchers, auto-park to 1 quiet cable) & Scene Profiles (`Include FX` default ON, auto-switch triggers with fallback to `default_scene`)
 - [x] Inline `COMP` / `LIM` mini rotary controls on Desk output strips with right-click/double-click reset (`crates/gui/src/widgets.rs`, `main.rs`, `dialogs.rs`)
+- [x] Stage 1 RAM & Background CPU Optimization: destroy-on-hide + `trim_working_set()`, idle polling pause, lazy DSP buffers, and `[profile.release]` LTO/strip
+- [x] Smart GPU Mode: `wgpu` GPU acceleration when focused + `0%` GPU idle freeze when unfocused or in tray, with optional `Keep meters live when unfocused (5 FPS)` toggle in Settings
 
 ## Open / Next Steps
 - [ ] Manual Windows hardware verification for Auto-Routing & Scenes (Quick Setup Voice/Music/Game, concurrent multi-app mixing, Alt-Tab sticky game tracking, auto-switch & fallback)

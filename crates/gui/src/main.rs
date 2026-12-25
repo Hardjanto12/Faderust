@@ -399,6 +399,8 @@ pub struct App {
     pub dialog: Option<Dialog>,
     visible: shell::Visible,
     win_id: Option<window::Id>,
+    /// Window currently holding keyboard focus (`None` when Alt-Tabbed away or in tray).
+    focused_win: Option<window::Id>,
     dir: PathBuf,
     prefs: shell::Prefs,
     pub autostart: bool,
@@ -693,6 +695,7 @@ pub enum Edit {
     TestChannel(bool),
     /// The test build to follow, by tag.
     TrayPopup(bool),
+    UnfocusedLiveMeters(bool),
     AccentHex(String),
     SignalHex(String),
     Accent(String),
@@ -749,6 +752,7 @@ pub enum Message {
     WindowClose(window::Id),
     ClosePopup,
     PopupOpened(window::Id),
+    Focused(window::Id),
     DialogHwnd(u64),
     /// Pause / play on the computer that sends the network sound.
     NetPlayPause,
@@ -1377,14 +1381,39 @@ impl App {
         }
     }
 
-    /// Closing the window keeps the mixer running in the tray.
+    fn has_open_window(&self) -> bool {
+        self.win_id.is_some() || self.dialog_win.is_some() || self.popup_id.is_some()
+    }
+
+    /// Whether the UI should actively pull snapshots and redraw frames right now.
+    /// Tray (no open window) always returns `false` (0% GPU).
+    /// Unfocused returns `false` unless `unfocused_live_meters` is enabled (5 FPS).
+    fn is_render_active(&self) -> bool {
+        self.has_open_window()
+            && (self.focused_win.is_some() || self.prefs.unfocused_live_meters)
+    }
+
+    fn sync_active_render(&self) {
+        self.visible
+            .store(self.is_render_active(), Ordering::Relaxed);
+    }
+
+    /// Closing the window destroys its GUI surface and keeps the mixer running
+    /// in the tray for minimal RAM and 0% GPU idle overhead.
     fn hide(&mut self) -> Task<Message> {
         self.remember_window();
-        self.visible.store(false, Ordering::Relaxed);
-        match self.win_id {
-            Some(id) => window::set_mode(id, window::Mode::Hidden),
-            None => Task::none(),
+        self.focused_win = None;
+        self.dialog = None;
+        self.sound_cache.clear();
+        self.sound_cache.shrink_to_fit();
+        let mut tasks = vec![self.sync_dialog_window()];
+        if let Some(id) = self.win_id.take() {
+            self.hwnd = 0;
+            tasks.push(window::close(id));
         }
+        self.sync_active_render();
+        shell::trim_working_set();
+        Task::batch(tasks)
     }
 
     /// Opens the compact mixer next to the tray icon in a window of its
@@ -1431,8 +1460,10 @@ impl App {
         let (id, open) = window::open(settings);
         self.popup_id = Some(id);
         self.popup_at = Some(Instant::now());
-        // The engine only sends levels while a window is shown.
-        self.popup_hid_main = !self.visible.swap(true, Ordering::Relaxed);
+        self.focused_win = Some(id);
+        // The engine only sends levels while a window is active.
+        self.popup_hid_main = self.win_id.is_none();
+        self.sync_active_render();
         self.clear_caches();
         open.map(Message::PopupOpened)
     }
@@ -1441,10 +1472,11 @@ impl App {
         let Some(id) = self.popup_id.take() else {
             return Task::none();
         };
-        if self.popup_hid_main {
-            self.visible.store(false, Ordering::Relaxed);
+        if self.focused_win == Some(id) {
+            self.focused_win = None;
         }
         self.popup_hid_main = false;
+        self.sync_active_render();
         self.clear_caches();
         window::close(id)
     }
@@ -1482,6 +1514,8 @@ impl App {
                 };
                 let (id, open) = window::open(settings);
                 self.dialog_win = Some(id);
+                self.focused_win = Some(id);
+                self.sync_active_render();
                 self.dialog_w = size.width;
                 // Centre it over the main window in real pixels: the logical
                 // position above is wrong on a second monitor or another scale.
@@ -1490,6 +1524,10 @@ impl App {
             }
             (None, Some(id)) => {
                 self.dialog_win = None;
+                if self.focused_win == Some(id) {
+                    self.focused_win = self.win_id;
+                }
+                self.sync_active_render();
                 window::close(id)
             }
             _ => Task::none(),
@@ -1520,11 +1558,12 @@ impl App {
     }
 
     fn show(&mut self) -> Task<Message> {
-        self.visible.store(true, Ordering::Relaxed);
         self.popup_hid_main = false;
         let maximize = std::mem::take(&mut self.pending_max);
         match self.win_id {
             Some(id) => {
+                self.focused_win = Some(id);
+                self.sync_active_render();
                 let mut tasks = vec![
                     window::set_mode(id, window::Mode::Windowed),
                     window::minimize(id, false),
@@ -1535,7 +1574,14 @@ impl App {
                 tasks.push(window::gain_focus(id));
                 Task::batch(tasks)
             }
-            None => Task::none(),
+            None => {
+                let max_now = maximize || (self.prefs.win_max && max_screen(&self.prefs).is_none());
+                let (id, open) = window::open(main_window(self.prefs.win, max_now));
+                self.win_id = Some(id);
+                self.focused_win = Some(id);
+                self.sync_active_render();
+                open.map(|id| Message::WinId(Some(id)))
+            }
         }
     }
 
@@ -1935,6 +1981,7 @@ impl App {
             },
             visible,
             win_id: None,
+            focused_win: None,
             dir,
             autostart: shell::autostart_enabled(),
             mic_device: None,
@@ -2056,6 +2103,8 @@ impl App {
         let maximized = app.prefs.win_max && max_screen(&app.prefs).is_none();
         let (main_id, open) = window::open(main_window(app.prefs.win, maximized));
         app.win_id = Some(main_id);
+        app.focused_win = Some(main_id);
+        app.sync_active_render();
         let mut tasks = vec![app.open(dialog), open.map(|id| Message::WinId(Some(id)))];
         if hide_closed(app.hide_after) {
             tasks.push(app.load_apps());
@@ -2471,6 +2520,19 @@ impl App {
                 }
             }
             Message::DismissNotice(id) => self.notice.retain(|t| t.id != id),
+            Message::Focused(id) => {
+                self.focused_win = Some(id);
+                self.sync_active_render();
+                let snap = self
+                    .core
+                    .last_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(snap) = snap {
+                    self.apply(&snap, 0.05);
+                }
+            }
             Message::Unfocused(id) => {
                 // Not right after opening: the window is still taking focus.
                 let fresh = self
@@ -2478,6 +2540,10 @@ impl App {
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
                 if self.popup_id == Some(id) && !fresh {
                     return self.close_popup();
+                }
+                if self.focused_win == Some(id) {
+                    self.focused_win = None;
+                    self.sync_active_render();
                 }
             }
             Message::PopupAt(screen) => return self.open_popup(screen),
@@ -2924,6 +2990,10 @@ impl App {
                 if show {
                     let t = self.show();
                     self.jobs.push(t);
+                }
+                if !self.is_render_active() {
+                    self.last = now;
+                    return Task::batch(std::mem::take(&mut self.jobs));
                 }
                 let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
                 self.last = now;
@@ -3649,6 +3719,10 @@ impl App {
             }
             Edit::Debug(on) => self.set_look(|p| p.debug = on),
             Edit::TrayPopup(on) => self.set_look(|p| p.tray_popup = on),
+            Edit::UnfocusedLiveMeters(on) => {
+                self.set_look(|p| p.unfocused_live_meters = on);
+                self.sync_active_render();
+            }
             Edit::Picker(t) => {
                 self.picker = if self.picker.is_some_and(|(x, _)| x == t) {
                     None
@@ -6644,9 +6718,14 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let moving = self.strips.iter().any(|s| gliding(s.pos, s.db))
             || self.outs.iter().any(|m| gliding(m.pos, m.db));
-        let every = if shell::is_visible(&self.visible) || self.popup_id.is_some() {
-            // Faster while a fader glides, so the movement is fluid.
-            if moving {
+        let active = self.is_render_active();
+        let focused = self.focused_win.is_some();
+        let every = if active {
+            if !focused {
+                // Optional slow live meters (~5 FPS) on secondary monitors.
+                200
+            } else if moving {
+                // Faster while a fader glides, so the movement is fluid.
                 11
             } else if self.quiet() {
                 // Nothing plays and nothing moves: redraw less often.
@@ -6655,9 +6734,10 @@ impl App {
                 33
             }
         } else {
-            250
+            // Tray or unfocused freeze mode: 0 GPU draw calls, slow tray poll only.
+            500
         };
-        let poll = if hide_closed(self.hide_after) {
+        let poll = if focused && hide_closed(self.hide_after) {
             iced::time::every(Duration::from_secs(3)).map(|_| Message::PollApps)
         } else {
             Subscription::none()
@@ -6672,6 +6752,7 @@ impl App {
                 }
                 iced::Event::Window(window::Event::Moved(p)) => Some(Message::Moved(id, p)),
                 iced::Event::Window(window::Event::Rescaled(_)) => Some(Message::Rescaled(id)),
+                iced::Event::Window(window::Event::Focused) => Some(Message::Focused(id)),
                 iced::Event::Window(window::Event::Unfocused) => Some(Message::Unfocused(id)),
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
                     iced::mouse::Button::Left,

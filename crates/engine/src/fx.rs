@@ -884,10 +884,14 @@ fn apply_pan(frames: &mut [f32], pan: f32) {
 }
 
 /// The effects of one input, run in its callback. Real-time safe.
+///
+/// Heavy buffers (`denoise`, `echo`, `reverb`) are allocated lazily the first
+/// time each effect is enabled and released again when turned off.
 pub struct FxChain {
-    /// Left and right; only at [`RNN_RATE`].
+    /// Left and right; only at [`RNN_RATE`] and while `denoise` is enabled.
     denoise: Option<[Denoiser; 2]>,
     denoising: bool,
+    sample_rate: u32,
     rate: f32,
     seen: Option<u32>,
     settings: FxSettings,
@@ -898,8 +902,8 @@ pub struct FxChain {
     gate: Gate,
     comp: Compressor,
     limiter: Limiter,
-    echo: Echo,
-    reverb: Reverb,
+    echo: Option<Echo>,
+    reverb: Option<Reverb>,
     open_at: f32,
     close_at: f32,
 }
@@ -912,8 +916,9 @@ impl FxChain {
     pub fn new(sample_rate: u32) -> Self {
         let rate = sample_rate.max(1) as f32;
         Self {
-            denoise: (sample_rate == RNN_RATE).then(|| [Denoiser::new(), Denoiser::new()]),
+            denoise: None,
             denoising: false,
+            sample_rate,
             rate,
             seen: None,
             settings: FxSettings::default(),
@@ -924,8 +929,8 @@ impl FxChain {
             gate: Gate::new(rate),
             comp: Compressor::new(rate),
             limiter: Limiter::new(rate),
-            echo: Echo::new(rate),
-            reverb: Reverb::new(rate),
+            echo: None,
+            reverb: None,
             open_at: 0.0,
             close_at: 0.0,
         }
@@ -934,6 +939,14 @@ impl FxChain {
     fn reload(&mut self, s: FxSettings) {
         let rate = self.rate;
         self.settings = s;
+        if s.denoise && self.sample_rate == RNN_RATE {
+            if self.denoise.is_none() {
+                self.denoise = Some([Denoiser::new(), Denoiser::new()]);
+            }
+        } else {
+            self.denoise = None;
+            self.denoising = false;
+        }
         if s.low_cut_hz > 0.0 {
             self.low_cut = self.low_cut.highpass(rate, s.low_cut_hz);
         }
@@ -951,8 +964,18 @@ impl FxChain {
             s.comp_makeup_db,
         );
         self.limiter.set(s.limiter_ceiling_db);
-        self.echo.set(rate, &s);
-        self.reverb.set(s.reverb_room, s.reverb_damp, s.reverb_mix);
+        if s.echo {
+            self.echo.get_or_insert_with(|| Echo::new(rate)).set(rate, &s);
+        } else {
+            self.echo = None;
+        }
+        if s.reverb {
+            self.reverb
+                .get_or_insert_with(|| Reverb::new(rate))
+                .set(s.reverb_room, s.reverb_damp, s.reverb_mix);
+        } else {
+            self.reverb = None;
+        }
     }
 
     /// Processes interleaved stereo frames in place.
@@ -1006,15 +1029,11 @@ impl FxChain {
         } else {
             self.comp.reset();
         }
-        if s.echo {
-            self.echo.run(frames);
-        } else {
-            self.echo.running = false;
+        if let Some(echo) = self.echo.as_mut() {
+            echo.run(frames);
         }
-        if s.reverb {
-            self.reverb.run(frames);
-        } else {
-            self.reverb.running = false;
+        if let Some(reverb) = self.reverb.as_mut() {
+            reverb.run(frames);
         }
         if s.limiter {
             self.limiter.run(frames);
