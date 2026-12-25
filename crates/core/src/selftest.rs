@@ -393,7 +393,7 @@ mod tests {
         assert_eq!(find(&checks, "Discord").status, Status::Warn);
         assert_eq!(find(&checks, "PS5").status, Status::Ok);
         // A released output has no buffer verdict.
-        assert!(checks.iter().all(|c| !c.title.starts_with("Puffer")));
+        assert!(checks.iter().all(|c| !c.title.starts_with("Buffer")));
     }
 
     #[test]
@@ -405,7 +405,7 @@ mod tests {
             looped: false,
         };
         let checks = evaluate(&f);
-        let buffer = find(&checks, "Puffer");
+        let buffer = find(&checks, "Buffer");
         assert_eq!(buffer.status, Status::Warn);
         assert!(buffer.detail.contains("40 ms"), "{}", buffer.detail);
         assert!(buffer.detail.contains('3') && buffer.detail.contains("960"));
@@ -416,7 +416,7 @@ mod tests {
         let mut f = facts();
         f.lanes[0][0].looped = true;
         let checks = evaluate(&f);
-        let c = find(&checks, "Rückkopplung");
+        let c = find(&checks, "Feedback");
         assert_eq!(c.status, Status::Fail);
         assert!(c.detail.contains("Mikro → PS5"), "{}", c.detail);
     }
@@ -427,20 +427,20 @@ mod tests {
         f.config = ConfigFile::Broken("expected a table".into());
         f.token = false;
         let checks = evaluate(&f);
-        assert_eq!(find(&checks, "Konfiguration").status, Status::Fail);
-        assert!(find(&checks, "Konfiguration")
+        assert_eq!(find(&checks, "Configuration").status, Status::Fail);
+        assert!(find(&checks, "Configuration")
             .detail
             .contains("expected a table"));
-        assert_eq!(find(&checks, "Fernsteuerung").status, Status::Fail);
+        assert_eq!(find(&checks, "Remote control").status, Status::Fail);
         f.config = ConfigFile::Missing;
-        assert_eq!(find(&evaluate(&f), "Konfiguration").status, Status::Info);
+        assert_eq!(find(&evaluate(&f), "Configuration").status, Status::Info);
     }
 
     #[test]
     fn no_devices_configured_is_a_failure() {
         let mut f = facts();
         f.inputs.clear();
-        assert_eq!(find(&evaluate(&f), "Geräte").status, Status::Fail);
+        assert_eq!(find(&evaluate(&f), "Devices").status, Status::Fail);
     }
 
     #[test]

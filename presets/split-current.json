@@ -1,0 +1,30 @@
+{
+  "name": "Split (Design)",
+  "gains": [
+    [
+      { "db": -3.0, "muted": false },
+      { "db": 0.0, "muted": true },
+      { "db": -3.0, "muted": false }
+    ],
+    [
+      { "db": 0.0, "muted": false },
+      { "db": 0.0, "muted": false },
+      { "db": 0.0, "muted": true }
+    ],
+    [
+      { "db": -12.0, "muted": false },
+      { "db": 0.0, "muted": true },
+      { "db": 0.0, "muted": true }
+    ],
+    [
+      { "db": 0.0, "muted": false },
+      { "db": 0.0, "muted": true },
+      { "db": 0.0, "muted": false }
+    ],
+    [
+      { "db": -6.0, "muted": false },
+      { "db": 0.0, "muted": true },
+      { "db": -6.0, "muted": false }
+    ]
+  ]
+}

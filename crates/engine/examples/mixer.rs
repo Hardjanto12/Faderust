@@ -129,8 +129,10 @@ fn run(args: Args) -> Result<(), String> {
                 device: d.clone(),
                 buffer_ms: *ms,
                 release_after: None,
+                exclusive: false,
             })
             .collect(),
+        hq_drift: false,
     };
     let (n_in, n_out) = (config.inputs.len(), config.outputs.len());
     let mut engine = Engine::new(backend, config).map_err(|e| e.to_string())?;

@@ -14,12 +14,16 @@ use crate::fx::{FxChain, InputFx};
 use crate::lane::{Lane, LaneStats};
 use crate::matrix::MixMatrix;
 use crate::meter::PeakMeter;
+use crate::output_fx::{OutputFx, OutputFxChain};
+use crate::recorder::Recorder;
 use crate::BUS_CHANNELS;
 
 /// Largest block an output node mixes at once; bigger callbacks are split.
 const MAX_BLOCK_FRAMES: usize = 1024;
 /// Capacity of the command and garbage queues of each node.
 const QUEUE_LEN: usize = 64;
+/// Micro fade-in duration on stream open/reconnect to prevent clicks/pops.
+const FADE_IN_S: f32 = 0.005;
 
 /// Input end of a lane.
 pub type LaneInput = (Producer<f32>, Arc<LaneStats>);
@@ -115,6 +119,7 @@ pub struct InputNode {
     link: DuckLink,
     ducker: Ducker,
     sample_rate: f32,
+    recorder: Option<Recorder>,
     queues: Queues<InputCommand>,
 }
 
@@ -137,10 +142,17 @@ impl InputNode {
                 link,
                 ducker: Ducker::new(),
                 sample_rate: sample_rate.max(1) as f32,
+                recorder: None,
                 queues,
             },
             handle,
         )
+    }
+
+    /// Attaches a real-time-safe stereo recorder tap for this input (post-FX).
+    pub fn with_recorder(mut self, recorder: Recorder) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     fn apply_commands(&mut self) {
@@ -199,6 +211,10 @@ impl InputNode {
             }
             done += frames;
 
+            if let Some(recorder) = &self.recorder {
+                recorder.push_stereo(block);
+            }
+
             for (producer, stats) in self.lanes.iter_mut().flatten() {
                 let writable = (producer.slots() / BUS_CHANNELS).min(frames);
                 if writable < frames {
@@ -234,14 +250,20 @@ fn to_stereo(frame: &[f32]) -> (f32, f32) {
     }
 }
 
-/// Output side: mixes every input's lane with the matrix gains.
+/// Output side: mixes every input's lane with the matrix gains, runs optional
+/// output bus DSP (6-band EQ, limiter, sync delay) and taps an optional
+/// stereo WAV recorder.
 pub struct OutputNode {
     index: usize,
     /// Indexed by input slot.
     lanes: Vec<Option<Box<Lane>>>,
     matrix: Arc<MixMatrix>,
     meter: Arc<PeakMeter>,
+    fx: Option<(Arc<OutputFx>, OutputFxChain)>,
+    recorder: Option<Recorder>,
     mix: Vec<f32>,
+    fade_in_pos: u32,
+    fade_in_len: u32,
     queues: Queues<OutputCommand>,
 }
 
@@ -260,11 +282,28 @@ impl OutputNode {
                 lanes,
                 matrix,
                 meter,
+                fx: None,
+                recorder: None,
                 mix: vec![0.0; MAX_BLOCK_FRAMES * BUS_CHANNELS],
+                fade_in_pos: 0,
+                fade_in_len: 0,
                 queues,
             },
             handle,
         )
+    }
+
+    /// Attaches output bus DSP (6-band parametric EQ, limiter, sync delay).
+    pub fn with_fx(mut self, fx: Arc<OutputFx>, sample_rate: u32) -> Self {
+        self.fx = Some((fx, OutputFxChain::new(sample_rate)));
+        self.fade_in_len = ((sample_rate as f32 * FADE_IN_S).round() as u32).max(1);
+        self
+    }
+
+    /// Attaches a real-time-safe stereo recorder tap for this output bus.
+    pub fn with_recorder(mut self, recorder: Recorder) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     fn apply_commands(&mut self) {
@@ -296,7 +335,25 @@ impl OutputNode {
                     lane.render_add(mix, gain);
                 }
             }
+            if let Some((fx, chain)) = &mut self.fx {
+                chain.process(fx, mix);
+            }
+            if self.fade_in_pos < self.fade_in_len {
+                let len = self.fade_in_len as f32;
+                for frame in mix.chunks_exact_mut(BUS_CHANNELS) {
+                    if self.fade_in_pos >= self.fade_in_len {
+                        break;
+                    }
+                    let g = self.fade_in_pos as f32 / len;
+                    frame[0] *= g;
+                    frame[1] *= g;
+                    self.fade_in_pos += 1;
+                }
+            }
             self.meter.update(mix);
+            if let Some(recorder) = &self.recorder {
+                recorder.push_stereo(mix);
+            }
             for (dst, src) in out
                 .chunks_exact_mut(channels)
                 .zip(mix.chunks_exact(BUS_CHANNELS))
@@ -338,6 +395,7 @@ mod tests {
                 input_rate: in_rate,
                 output_rate: out_rate,
                 target_ms,
+                hq_drift: false,
             },
             Arc::clone(&stats),
         );
@@ -535,6 +593,7 @@ mod tests {
             input_rate: 48_000,
             output_rate: 48_000,
             target_ms: 10,
+            hq_drift: false,
         };
         let stats = Arc::new(LaneStats::default());
         let (_p1, l1) = lane(spec, Arc::clone(&stats));

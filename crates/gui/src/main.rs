@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 
 use faderust_core::audio::{Command, Notice, UiState};
 use faderust_core::config::{Config as CoreConfig, InputEntry};
-use faderust_core::config::{Duck, Fx as CoreFx, Gain};
+use faderust_core::config::{
+    Duck, Fx as CoreFx, Gain, OutputFx as CoreOutputFx, RecordFormat as CoreRecordFormat,
+};
 use faderust_core::selftest::Check;
 use faderust_core::update::Update;
 use faderust_core::{cable, AppState, Apps, Devices, Host, StreamDeckStatus, WindowsAudio};
@@ -55,14 +57,14 @@ use style::{key, Look};
 const LOGO: &[u8] = include_bytes!("../assets/logo.png");
 
 pub const RELEASE: &[(u32, &str)] = &[
-    (0, "Nie frei"),
-    (5, "Frei nach 5 s"),
-    (30, "Frei nach 30 s"),
-    (120, "Frei nach 2 min"),
+    (0, "Never release"),
+    (5, "Release after 5 s"),
+    (30, "Release after 30 s"),
+    (120, "Release after 2 min"),
 ];
-pub const HIDE_AFTER: &[&str] = &["Beendete", "Nie", "Nach 5 s", "Nach 2 min"];
+pub const HIDE_AFTER: &[&str] = &["Closed", "Never", "After 5 s", "After 2 min"];
 
-/// Stored in `ui.json` for "Beendete": hide only programs that are closed.
+/// Stored in `ui.json` for "Closed": hide only programs that are closed.
 const CLOSED_ONLY: u64 = u64::MAX;
 
 /// Row before a strip move and the `(output, dB)` pairs the move applied.
@@ -133,6 +135,12 @@ pub struct Strip {
     hist: Vec<f32>,
     /// Row before the strip fader started moving, see [`App::move_strip`].
     anchor: Option<Anchor>,
+    /// True while per-input recording is active on this strip.
+    pub recording: bool,
+    /// Frames written in the current per-input recording.
+    pub rec_frames: u64,
+    /// Active app names currently routed into this `group:*` strip.
+    pub routed_apps: Vec<String>,
 }
 
 pub struct Out {
@@ -155,6 +163,10 @@ pub struct Out {
     target: f32,
     /// Was playing at the last snapshot (a hidden output returns with sound).
     playing: bool,
+    /// True while WAV recording is active on this output bus.
+    pub recording: bool,
+    /// Frames written in the current recording.
+    pub rec_frames: u64,
 }
 
 /// Index the design preview's sample strips carry: messages for it are
@@ -195,6 +207,9 @@ impl Strip {
                 .map(|k| 0.45 + 0.35 * (k as f32 * 0.35).sin() * (k as f32 / HIST_LEN as f32))
                 .collect(),
             anchor: None,
+            recording: false,
+            rec_frames: 0,
+            routed_apps: Vec::new(),
         }
     }
 }
@@ -217,6 +232,8 @@ impl Out {
             vel: 0.0,
             target: shown,
             playing: true,
+            recording: false,
+            rec_frames: 0,
         }
     }
 }
@@ -233,6 +250,19 @@ pub struct Fx {
     pub echo_ms: f32,
     pub echo_feedback: f32,
     pub echo_mix: f32,
+    pub comp: bool,
+    pub comp_threshold_db: f32,
+    pub comp_ratio: f32,
+    pub comp_attack_ms: f32,
+    pub comp_release_ms: f32,
+    pub comp_makeup_db: f32,
+    pub limiter: bool,
+    pub limiter_ceiling_db: f32,
+    pub reverb: bool,
+    pub reverb_room: f32,
+    pub reverb_damp: f32,
+    pub reverb_mix: f32,
+    pub pan: f32,
 }
 
 impl From<CoreFx> for Fx {
@@ -248,6 +278,19 @@ impl From<CoreFx> for Fx {
             echo_ms: f.echo_ms,
             echo_feedback: f.echo_feedback,
             echo_mix: f.echo_mix,
+            comp: f.comp,
+            comp_threshold_db: f.comp_threshold_db,
+            comp_ratio: f.comp_ratio,
+            comp_attack_ms: f.comp_attack_ms,
+            comp_release_ms: f.comp_release_ms,
+            comp_makeup_db: f.comp_makeup_db,
+            limiter: f.limiter,
+            limiter_ceiling_db: f.limiter_ceiling_db,
+            reverb: f.reverb,
+            reverb_room: f.reverb_room,
+            reverb_damp: f.reverb_damp,
+            reverb_mix: f.reverb_mix,
+            pan: f.pan,
         }
     }
 }
@@ -267,6 +310,19 @@ impl From<&Fx> for CoreFx {
             echo_ms: f.echo_ms,
             echo_feedback: f.echo_feedback,
             echo_mix: f.echo_mix,
+            comp: f.comp,
+            comp_threshold_db: f.comp_threshold_db,
+            comp_ratio: f.comp_ratio,
+            comp_attack_ms: f.comp_attack_ms,
+            comp_release_ms: f.comp_release_ms,
+            comp_makeup_db: f.comp_makeup_db,
+            limiter: f.limiter,
+            limiter_ceiling_db: f.limiter_ceiling_db,
+            reverb: f.reverb,
+            reverb_room: f.reverb_room,
+            reverb_damp: f.reverb_damp,
+            reverb_mix: f.reverb_mix,
+            pan: f.pan,
         }
     }
 }
@@ -288,6 +344,7 @@ pub enum Dialog {
     Soundboard,
     Help,
     Fx(usize),
+    OutFx(usize),
 }
 
 pub struct App {
@@ -342,6 +399,8 @@ pub struct App {
     pub dialog: Option<Dialog>,
     visible: shell::Visible,
     win_id: Option<window::Id>,
+    /// Window currently holding keyboard focus (`None` when Alt-Tabbed away or in tray).
+    focused_win: Option<window::Id>,
     dir: PathBuf,
     prefs: shell::Prefs,
     pub autostart: bool,
@@ -392,6 +451,10 @@ pub struct App {
     pub strips: Vec<Strip>,
     pub outs: Vec<Out>,
     pub fx: Vec<Fx>,
+    /// Per-output bus processing: 6-band EQ, limiter, sync delay.
+    pub out_fx: Vec<CoreOutputFx>,
+    /// Preferred file format for output & multitrack recordings.
+    pub record_format: CoreRecordFormat,
     /// Ducking per input, like `fx`.
     pub duck: Vec<Duck>,
     pub presets: Vec<String>,
@@ -399,6 +462,18 @@ pub struct App {
     pub sounds: Vec<faderust_core::config::Sound>,
     sound_cache: std::collections::HashMap<String, Arc<faderust_core::soundboard::Sample>>,
     pub new_preset: String,
+    pub active_scene: Option<String>,
+    /// 0 = Running Apps, 1 = Auto-Routing Rules.
+    pub apps_tab: u8,
+    /// New auto-routing rule draft: 0 = Exe, 1 = Pattern, 2 = ActiveGame.
+    pub rule_kind: u8,
+    pub rule_value: String,
+    pub rule_target: String,
+    /// New scene draft options.
+    pub scene_include_fx: bool,
+    /// 0 = None, 1 = ActiveGame, 2 = Exe.
+    pub scene_trigger_kind: u8,
+    pub scene_trigger_exe: String,
     /// Search text and "only switched on" of the programs window.
     pub apps_filter: String,
     /// The strip being dragged to another place.
@@ -491,7 +566,32 @@ pub enum Edit {
     EqStyle(usize, [f32; 3]),
     EchoFeedback(usize, f32),
     EchoMix(usize, f32),
+    Comp(usize, bool),
+    CompThreshold(usize, f32),
+    CompRatio(usize, f32),
+    CompAttack(usize, f32),
+    CompRelease(usize, f32),
+    CompMakeup(usize, f32),
+    Limiter(usize, bool),
+    LimiterCeiling(usize, f32),
+    Reverb(usize, bool),
+    ReverbRoom(usize, f32),
+    ReverbDamp(usize, f32),
+    ReverbMix(usize, f32),
+    Pan(usize, f32),
     ResetFx(usize),
+    EqReset(usize),
+    OutEqEnabled(usize, bool),
+    OutEqGain(usize, usize, f32),
+    OutEqFreq(usize, usize, f32),
+    OutEqQ(usize, usize, f32),
+    OutEqReset(usize),
+    OutComp(usize, f32),
+    OutLimiter(usize, bool),
+    OutLimiterCeiling(usize, f32),
+    OutLimiterReset(usize),
+    OutDelayMs(usize, f32),
+    OutFxReset(usize),
     /// Which input lowers this one (none = off).
     DuckTrigger(usize, Option<usize>),
     DuckThreshold(usize, f32),
@@ -518,6 +618,8 @@ pub enum Edit {
     OutDevice(usize, String),
     OutBuffer(usize, String),
     OutRelease(usize, u32),
+    OutExclusive(usize, bool),
+    HqDrift(bool),
     OutAdd,
     MicAdd,
     /// Park the program on a quiet cable, then record it: (program, label, pids, cable id).
@@ -593,6 +695,7 @@ pub enum Edit {
     TestChannel(bool),
     /// The test build to follow, by tag.
     TrayPopup(bool),
+    UnfocusedLiveMeters(bool),
     AccentHex(String),
     SignalHex(String),
     Accent(String),
@@ -606,6 +709,20 @@ pub enum Edit {
     ExportPreset(String),
     ImportPreset,
     DeletePreset(String),
+    AppsTab(u8),
+    RuleKind(u8),
+    RuleValue(String),
+    RuleTarget(String),
+    AddRule,
+    ToggleRule(usize, bool),
+    RemoveRule(usize),
+    AutoParkRouted(bool),
+    QuickSetupRouting,
+    SceneIncludeFx(bool),
+    SceneTriggerKind(u8),
+    SceneTriggerExe(String),
+    SceneAutoSwitch(bool),
+    DefaultScene(Option<String>),
     Soundboard(bool),
     SoundPlay(usize),
     SoundStop,
@@ -635,6 +752,7 @@ pub enum Message {
     WindowClose(window::Id),
     ClosePopup,
     PopupOpened(window::Id),
+    Focused(window::Id),
     DialogHwnd(u64),
     /// Pause / play on the computer that sends the network sound.
     NetPlayPause,
@@ -671,6 +789,14 @@ pub enum Message {
     TestBuildsLoaded(Result<Vec<faderust_core::update::TestBuild>, String>),
     /// A press on an output's device line: release it, or open it again.
     ToggleRelease(usize),
+    /// Starts or stops WAV recording on an output bus.
+    ToggleRecord(usize),
+    /// Starts or stops per-input recording on a strip (post-FX).
+    ToggleInputRecord(usize),
+    /// Starts or stops multitrack recording of all connected inputs.
+    ToggleMultitrack,
+    /// Selects the file format for new recordings.
+    RecordFormat(CoreRecordFormat),
     InstallUpdate,
     UpdateInstalled(Result<(), String>),
     /// The test build was downloaded ahead of time (its key, the outcome).
@@ -704,7 +830,10 @@ impl Message {
                 | Message::Master(SAMPLE, _)
                 | Message::MasterMute(SAMPLE)
                 | Message::ToggleRelease(SAMPLE)
+                | Message::ToggleRecord(SAMPLE)
+                | Message::ToggleInputRecord(SAMPLE)
                 | Message::Open(Some(Dialog::Fx(SAMPLE)))
+                | Message::Open(Some(Dialog::OutFx(SAMPLE)))
                 | Message::Edit(
                     Edit::Dismiss(SAMPLE) | Edit::Echo(SAMPLE, _) | Edit::HideOut(SAMPLE, _)
                 )
@@ -1090,6 +1219,8 @@ impl App {
             "terminal" => "terminal",
             "paper" => "paper",
             "neon" => "neon",
+            "opencode" => "opencode",
+            "opencode-light" => "opencode-light",
             _ => "dark",
         }
     }
@@ -1250,14 +1381,39 @@ impl App {
         }
     }
 
-    /// Closing the window keeps the mixer running in the tray.
+    fn has_open_window(&self) -> bool {
+        self.win_id.is_some() || self.dialog_win.is_some() || self.popup_id.is_some()
+    }
+
+    /// Whether the UI should actively pull snapshots and redraw frames right now.
+    /// Tray (no open window) always returns `false` (0% GPU).
+    /// Unfocused returns `false` unless `unfocused_live_meters` is enabled (5 FPS).
+    fn is_render_active(&self) -> bool {
+        self.has_open_window()
+            && (self.focused_win.is_some() || self.prefs.unfocused_live_meters)
+    }
+
+    fn sync_active_render(&self) {
+        self.visible
+            .store(self.is_render_active(), Ordering::Relaxed);
+    }
+
+    /// Closing the window destroys its GUI surface and keeps the mixer running
+    /// in the tray for minimal RAM and 0% GPU idle overhead.
     fn hide(&mut self) -> Task<Message> {
         self.remember_window();
-        self.visible.store(false, Ordering::Relaxed);
-        match self.win_id {
-            Some(id) => window::set_mode(id, window::Mode::Hidden),
-            None => Task::none(),
+        self.focused_win = None;
+        self.dialog = None;
+        self.sound_cache.clear();
+        self.sound_cache.shrink_to_fit();
+        let mut tasks = vec![self.sync_dialog_window()];
+        if let Some(id) = self.win_id.take() {
+            self.hwnd = 0;
+            tasks.push(window::close(id));
         }
+        self.sync_active_render();
+        shell::trim_working_set();
+        Task::batch(tasks)
     }
 
     /// Opens the compact mixer next to the tray icon in a window of its
@@ -1304,8 +1460,10 @@ impl App {
         let (id, open) = window::open(settings);
         self.popup_id = Some(id);
         self.popup_at = Some(Instant::now());
-        // The engine only sends levels while a window is shown.
-        self.popup_hid_main = !self.visible.swap(true, Ordering::Relaxed);
+        self.focused_win = Some(id);
+        // The engine only sends levels while a window is active.
+        self.popup_hid_main = self.win_id.is_none();
+        self.sync_active_render();
         self.clear_caches();
         open.map(Message::PopupOpened)
     }
@@ -1314,10 +1472,11 @@ impl App {
         let Some(id) = self.popup_id.take() else {
             return Task::none();
         };
-        if self.popup_hid_main {
-            self.visible.store(false, Ordering::Relaxed);
+        if self.focused_win == Some(id) {
+            self.focused_win = None;
         }
         self.popup_hid_main = false;
+        self.sync_active_render();
         self.clear_caches();
         window::close(id)
     }
@@ -1328,7 +1487,8 @@ impl App {
         match (self.dialog, self.dialog_win) {
             (Some(d), None) => {
                 let size = match d {
-                    Dialog::Fx(_) => Size::new(1120.0, 820.0),
+                    Dialog::Fx(_) => Size::new(1120.0, 860.0),
+                    Dialog::OutFx(_) => Size::new(1040.0, 680.0),
                     Dialog::Settings => Size::new(1200.0, 820.0),
                     Dialog::Log | Dialog::Selftest => Size::new(900.0, 700.0),
                     _ => Size::new(820.0, 720.0),
@@ -1354,6 +1514,8 @@ impl App {
                 };
                 let (id, open) = window::open(settings);
                 self.dialog_win = Some(id);
+                self.focused_win = Some(id);
+                self.sync_active_render();
                 self.dialog_w = size.width;
                 // Centre it over the main window in real pixels: the logical
                 // position above is wrong on a second monitor or another scale.
@@ -1362,6 +1524,10 @@ impl App {
             }
             (None, Some(id)) => {
                 self.dialog_win = None;
+                if self.focused_win == Some(id) {
+                    self.focused_win = self.win_id;
+                }
+                self.sync_active_render();
                 window::close(id)
             }
             _ => Task::none(),
@@ -1387,15 +1553,17 @@ impl App {
             Dialog::Soundboard => "Soundboard",
             Dialog::Help => "Erste Schritte",
             Dialog::Fx(_) => "Effekte",
+            Dialog::OutFx(_) => "Output Effects",
         }
     }
 
     fn show(&mut self) -> Task<Message> {
-        self.visible.store(true, Ordering::Relaxed);
         self.popup_hid_main = false;
         let maximize = std::mem::take(&mut self.pending_max);
         match self.win_id {
             Some(id) => {
+                self.focused_win = Some(id);
+                self.sync_active_render();
                 let mut tasks = vec![
                     window::set_mode(id, window::Mode::Windowed),
                     window::minimize(id, false),
@@ -1406,7 +1574,14 @@ impl App {
                 tasks.push(window::gain_focus(id));
                 Task::batch(tasks)
             }
-            None => Task::none(),
+            None => {
+                let max_now = maximize || (self.prefs.win_max && max_screen(&self.prefs).is_none());
+                let (id, open) = window::open(main_window(self.prefs.win, max_now));
+                self.win_id = Some(id);
+                self.focused_win = Some(id);
+                self.sync_active_render();
+                open.map(|id| Message::WinId(Some(id)))
+            }
         }
     }
 
@@ -1759,6 +1934,7 @@ impl App {
                 "design" => Some(Dialog::Settings),
                 "apps" => Some(Dialog::Apps),
                 "fx" => Some(Dialog::Fx(0)),
+                "outfx" => Some(Dialog::OutFx(0)),
                 "log" => Some(Dialog::Log),
                 "selftest" => Some(Dialog::Selftest),
                 "soundboard" => Some(Dialog::Soundboard),
@@ -1805,6 +1981,7 @@ impl App {
             },
             visible,
             win_id: None,
+            focused_win: None,
             dir,
             autostart: shell::autostart_enabled(),
             mic_device: None,
@@ -1863,11 +2040,21 @@ impl App {
             strips: vec![],
             outs: vec![],
             fx: vec![],
+            out_fx: vec![],
+            record_format: CoreRecordFormat::default(),
             duck: vec![],
             presets: vec![],
             sounds: vec![],
             sound_cache: Default::default(),
             new_preset: String::new(),
+            active_scene: None,
+            apps_tab: 0,
+            rule_kind: 0,
+            rule_value: String::new(),
+            rule_target: "group:voice".into(),
+            scene_include_fx: true,
+            scene_trigger_kind: 0,
+            scene_trigger_exe: String::new(),
             apps_filter: String::new(),
             drag: None,
             apps_only_on: false,
@@ -1916,6 +2103,8 @@ impl App {
         let maximized = app.prefs.win_max && max_screen(&app.prefs).is_none();
         let (main_id, open) = window::open(main_window(app.prefs.win, maximized));
         app.win_id = Some(main_id);
+        app.focused_win = Some(main_id);
+        app.sync_active_render();
         let mut tasks = vec![app.open(dialog), open.map(|id| Message::WinId(Some(id)))];
         if hide_closed(app.hide_after) {
             tasks.push(app.load_apps());
@@ -1999,6 +2188,7 @@ impl App {
         let now = Instant::now();
         let secs = hide_secs(self.hide_after);
         let closed_only = hide_closed(self.hide_after);
+        self.active_scene = snap.active_scene.clone();
         let startup = now.duration_since(self.started) < Duration::from_secs(4);
         while self.strips.len() < snap.inputs.len() {
             self.strips.push(Strip {
@@ -2025,6 +2215,9 @@ impl App {
                 row: vec![],
                 hist: Vec::new(),
                 anchor: None,
+                recording: false,
+                rec_frames: 0,
+                routed_apps: Vec::new(),
             });
             self.fx.push(CoreFx::default().into());
             self.duck.push(Duck::default());
@@ -2057,6 +2250,9 @@ impl App {
             s.routes = row.iter().map(|g| !g.muted).collect();
             s.row = row;
             s.program = d.device.starts_with("app:");
+            if s.routed_apps != d.routed_apps {
+                s.routed_apps.clone_from(&d.routed_apps);
+            }
             if s.device != d.device {
                 s.device.clone_from(&d.device);
             }
@@ -2087,6 +2283,8 @@ impl App {
                     self.duck[i] = duck;
                 }
             }
+            s.recording = d.recording;
+            s.rec_frames = d.rec_frames;
             s.shown = ease(s.shown, s.target, dt);
             peak_step(&mut s.peak, &mut s.peak_hold, s.shown, dt);
             if glide(&mut s.pos, &mut s.vel, s.db, dt, smooth) {
@@ -2109,10 +2307,23 @@ impl App {
                 vel: 0.0,
                 target: -120.0,
                 playing: false,
+                recording: false,
+                rec_frames: 0,
             });
         }
         self.outs.truncate(snap.outputs.len());
-        for (m, d) in self.outs.iter_mut().zip(&snap.outputs) {
+        while self.out_fx.len() < snap.outputs.len() {
+            self.out_fx.push(CoreOutputFx::default());
+        }
+        self.out_fx.truncate(snap.outputs.len());
+        for (o, (m, d)) in self.outs.iter_mut().zip(&snap.outputs).enumerate() {
+            if self.dialog != Some(Dialog::OutFx(o)) {
+                if let Some(fx) = d.out_fx {
+                    self.out_fx[o] = fx;
+                }
+            }
+            m.recording = d.recording;
+            m.rec_frames = d.rec_frames;
             if m.label.is_empty() {
                 m.hidden = self.prefs.hidden_outputs.contains(&d.label);
             }
@@ -2120,7 +2331,22 @@ impl App {
             let note = if d.released {
                 "Freigegeben".to_string()
             } else {
-                d.device_name.clone().unwrap_or_else(|| d.device.clone())
+                let base = d.device_name.clone().unwrap_or_else(|| d.device.clone());
+                if d.exclusive && d.exclusive_active {
+                    if is_opencode() {
+                        format!("[EXCL] {base}")
+                    } else {
+                        format!("EXCL · {base}")
+                    }
+                } else if d.exclusive {
+                    if is_opencode() {
+                        format!("[EXCL->shared] {base}")
+                    } else {
+                        format!("EXCL→Shared · {base}")
+                    }
+                } else {
+                    base
+                }
             };
             if m.label != d.label || m.db != master.db || m.muted != master.muted || m.note != note
             {
@@ -2294,6 +2520,19 @@ impl App {
                 }
             }
             Message::DismissNotice(id) => self.notice.retain(|t| t.id != id),
+            Message::Focused(id) => {
+                self.focused_win = Some(id);
+                self.sync_active_render();
+                let snap = self
+                    .core
+                    .last_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(snap) = snap {
+                    self.apply(&snap, 0.05);
+                }
+            }
             Message::Unfocused(id) => {
                 // Not right after opening: the window is still taking focus.
                 let fresh = self
@@ -2301,6 +2540,10 @@ impl App {
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
                 if self.popup_id == Some(id) && !fresh {
                     return self.close_popup();
+                }
+                if self.focused_win == Some(id) {
+                    self.focused_win = None;
+                    self.sync_active_render();
                 }
             }
             Message::PopupAt(screen) => return self.open_popup(screen),
@@ -2582,6 +2825,86 @@ impl App {
             Message::Level(i, db) => self.move_strip(i, db),
             Message::Cell(i, o, pos) => self.set_cell(i, o, scale::clamp(scale::from_pos(pos))),
             Message::ToggleRelease(o) => self.send(Command::ToggleRelease(o)),
+            Message::ToggleRecord(o) => {
+                if let Some(m) = self.outs.get(o) {
+                    if m.recording {
+                        self.send(Command::StopRecording(o));
+                    } else {
+                        let label = m.label.clone();
+                        let dir = self.config().record_dir;
+                        let fmt = self.record_format;
+                        let core = self.core.clone();
+                        self.jobs.push(blocking(
+                            move || -> Result<(), String> {
+                                if let Some(path) = files::record_save_path(
+                                    &label,
+                                    &dir,
+                                    fmt.extension(),
+                                    fmt.label(),
+                                )? {
+                                    faderust_core::send(&core, Command::StartRecording(o, path, fmt))?;
+                                }
+                                Ok(())
+                            },
+                            |r| Message::Loaded(Loaded::Done(Then::Nothing, r)),
+                        ));
+                    }
+                }
+            }
+            Message::ToggleInputRecord(i) => {
+                if let Some(s) = self.strips.get(i) {
+                    if s.recording {
+                        self.send(Command::StopInputRecording(i));
+                    } else {
+                        let label = s.label.clone();
+                        let dir = self.config().record_dir;
+                        let fmt = self.record_format;
+                        let core = self.core.clone();
+                        self.jobs.push(blocking(
+                            move || -> Result<(), String> {
+                                if let Some(path) = files::record_save_path(
+                                    &label,
+                                    &dir,
+                                    fmt.extension(),
+                                    fmt.label(),
+                                )? {
+                                    faderust_core::send(
+                                        &core,
+                                        Command::StartInputRecording(i, path, fmt),
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                            |r| Message::Loaded(Loaded::Done(Then::Nothing, r)),
+                        ));
+                    }
+                }
+            }
+            Message::ToggleMultitrack => {
+                if self.strips.iter().any(|s| s.recording) {
+                    self.send(Command::StopMultitrackRecording);
+                } else {
+                    let dir = self.config().record_dir;
+                    let fmt = self.record_format;
+                    let core = self.core.clone();
+                    self.jobs.push(blocking(
+                        move || -> Result<(), String> {
+                            if let Some(folder) = files::record_folder_path(&dir)? {
+                                faderust_core::send(
+                                    &core,
+                                    Command::StartMultitrackRecording(folder, fmt),
+                                )?;
+                            }
+                            Ok(())
+                        },
+                        |r| Message::Loaded(Loaded::Done(Then::Nothing, r)),
+                    ));
+                }
+            }
+            Message::RecordFormat(fmt) => {
+                self.record_format = fmt;
+                self.send(Command::SetRecordFormat(fmt));
+            }
             Message::Master(o, db) => {
                 if let Some(m) = self.outs.get_mut(o) {
                     m.db = db;
@@ -2667,6 +2990,10 @@ impl App {
                 if show {
                     let t = self.show();
                     self.jobs.push(t);
+                }
+                if !self.is_render_active() {
+                    self.last = now;
+                    return Task::batch(std::mem::take(&mut self.jobs));
                 }
                 let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
                 self.last = now;
@@ -2815,6 +3142,14 @@ impl App {
         }
     }
 
+    fn set_out_fx(&mut self, o: usize, f: impl FnOnce(&mut CoreOutputFx)) {
+        if let Some(fx) = self.out_fx.get_mut(o) {
+            f(fx);
+            let core = *fx;
+            self.send(Command::SetOutputFx(o, core));
+        }
+    }
+
     fn set_duck(&mut self, i: usize, f: impl FnOnce(&mut Duck)) {
         if let Some(duck) = self.duck.get_mut(i) {
             f(duck);
@@ -2847,10 +3182,61 @@ impl App {
             Edit::EqStyle(i, gains) => self.set_fx(i, |f| f.eq = gains),
             Edit::EchoFeedback(i, v) => self.set_fx(i, |f| f.echo_feedback = v),
             Edit::EchoMix(i, v) => self.set_fx(i, |f| f.echo_mix = v),
+            Edit::Comp(i, on) => self.set_fx(i, |f| f.comp = on),
+            Edit::CompThreshold(i, v) => self.set_fx(i, |f| f.comp_threshold_db = v),
+            Edit::CompRatio(i, v) => self.set_fx(i, |f| f.comp_ratio = v),
+            Edit::CompAttack(i, v) => self.set_fx(i, |f| f.comp_attack_ms = v),
+            Edit::CompRelease(i, v) => self.set_fx(i, |f| f.comp_release_ms = v),
+            Edit::CompMakeup(i, v) => self.set_fx(i, |f| f.comp_makeup_db = v),
+            Edit::Limiter(i, on) => self.set_fx(i, |f| f.limiter = on),
+            Edit::LimiterCeiling(i, v) => self.set_fx(i, |f| f.limiter_ceiling_db = v),
+            Edit::Reverb(i, on) => self.set_fx(i, |f| f.reverb = on),
+            Edit::ReverbRoom(i, v) => self.set_fx(i, |f| f.reverb_room = v),
+            Edit::ReverbDamp(i, v) => self.set_fx(i, |f| f.reverb_damp = v),
+            Edit::ReverbMix(i, v) => self.set_fx(i, |f| f.reverb_mix = v),
+            Edit::Pan(i, v) => self.set_fx(i, |f| f.pan = v),
             Edit::ResetFx(i) => {
                 self.set_fx(i, |f| *f = CoreFx::default().into());
                 self.set_duck(i, |d| *d = Duck::default());
             }
+            Edit::EqReset(i) => self.set_fx(i, |f| {
+                f.low_cut = 0;
+                f.eq = [0.0; 3];
+            }),
+            Edit::OutEqEnabled(o, on) => self.set_out_fx(o, |f| f.eq_enabled = on),
+            Edit::OutEqGain(o, b, v) => self.set_out_fx(o, |f| {
+                if let Some(band) = f.eq.get_mut(b) {
+                    band.gain_db = v;
+                }
+            }),
+            Edit::OutEqFreq(o, b, v) => self.set_out_fx(o, |f| {
+                if let Some(band) = f.eq.get_mut(b) {
+                    band.freq_hz = v;
+                }
+            }),
+            Edit::OutEqQ(o, b, v) => self.set_out_fx(o, |f| {
+                if let Some(band) = f.eq.get_mut(b) {
+                    band.q = v;
+                }
+            }),
+            Edit::OutEqReset(o) => self.set_out_fx(o, |f| {
+                f.eq = CoreOutputFx::default().eq;
+            }),
+            Edit::OutComp(o, v) => self.set_out_fx(o, |f| f.comp_amount = v),
+            Edit::OutLimiter(o, on) => self.set_out_fx(o, |f| f.limiter = on),
+            Edit::OutLimiterCeiling(o, v) => self.set_out_fx(o, |f| {
+                f.limiter_ceiling_db = v;
+                // Lowering the ceiling knob enables the limiter automatically (Voicemeeter feel).
+                if v < 0.0 {
+                    f.limiter = true;
+                }
+            }),
+            Edit::OutLimiterReset(o) => self.set_out_fx(o, |f| {
+                f.limiter = false;
+                f.limiter_ceiling_db = 0.0;
+            }),
+            Edit::OutDelayMs(o, v) => self.set_out_fx(o, |f| f.delay_ms = v),
+            Edit::OutFxReset(o) => self.set_out_fx(o, |f| *f = CoreOutputFx::default()),
             Edit::Refresh => {
                 let t = self.refresh_dialog();
                 self.jobs.push(t);
@@ -2943,7 +3329,7 @@ impl App {
                     self.reshaped = true;
                     self.draft_edit(|c| {
                         c.inputs.push(InputEntry {
-                            label: format!("Eingang {}", c.inputs.len() + 1),
+                            label: format!("Input {}", c.inputs.len() + 1),
                             device,
                             fx: Default::default(),
                             duck: Default::default(),
@@ -3018,17 +3404,27 @@ impl App {
                     x.release_secs = secs;
                 }
             }),
+            Edit::OutExclusive(o, on) => self.draft_edit(|c| {
+                if let Some(x) = c.outputs.get_mut(o) {
+                    x.exclusive = on;
+                }
+            }),
+            Edit::HqDrift(on) => self.draft_edit(|c| {
+                c.hq_drift = on;
+            }),
             Edit::OutAdd => {
                 let device = self.devs.outputs.first().map(|d| d.name.clone());
                 if let Some(device) = device {
                     self.reshaped = true;
                     self.draft_edit(|c| {
                         c.outputs.push(faderust_core::config::OutputEntry {
-                            label: format!("Ausgang {}", c.outputs.len() + 1),
+                            label: format!("Output {}", c.outputs.len() + 1),
                             device,
                             buffer_ms: 60,
                             master: Default::default(),
                             release_secs: 30,
+                            fx: Default::default(),
+                            exclusive: false,
                         });
                         for row in c
                             .gains
@@ -3054,6 +3450,8 @@ impl App {
                             buffer_ms: 30,
                             master: Default::default(),
                             release_secs: 30,
+                            fx: Default::default(),
+                            exclusive: false,
                         });
                         // The first input (usually the microphone) at 0 dB, the rest muted.
                         for row in c
@@ -3321,6 +3719,10 @@ impl App {
             }
             Edit::Debug(on) => self.set_look(|p| p.debug = on),
             Edit::TrayPopup(on) => self.set_look(|p| p.tray_popup = on),
+            Edit::UnfocusedLiveMeters(on) => {
+                self.set_look(|p| p.unfocused_live_meters = on);
+                self.sync_active_render();
+            }
             Edit::Picker(t) => {
                 self.picker = if self.picker.is_some_and(|(x, _)| x == t) {
                     None
@@ -3429,10 +3831,134 @@ impl App {
             Edit::NewPreset(t) => self.new_preset = t,
             Edit::AppsFilter(t) => self.apps_filter = t,
             Edit::AppsOnlyOn(v) => self.apps_only_on = v,
+            Edit::AppsTab(tab) => self.apps_tab = tab,
+            Edit::RuleKind(k) => self.rule_kind = k,
+            Edit::RuleValue(v) => self.rule_value = v,
+            Edit::RuleTarget(t) => self.rule_target = t,
+            Edit::AddRule => {
+                let matcher = match self.rule_kind {
+                    0 => {
+                        let v = self.rule_value.trim();
+                        if v.is_empty() {
+                            return;
+                        }
+                        let exe = if v.to_ascii_lowercase().ends_with(".exe") {
+                            v.to_string()
+                        } else {
+                            format!("{v}.exe")
+                        };
+                        faderust_core::config::RuleMatch::Exe(exe)
+                    }
+                    1 => {
+                        let v = self.rule_value.trim();
+                        if v.is_empty() {
+                            return;
+                        }
+                        faderust_core::config::RuleMatch::Pattern(v.to_string())
+                    }
+                    _ => faderust_core::config::RuleMatch::ActiveGame,
+                };
+                let target_group =
+                    faderust_core::router::normalize_group_device(&self.rule_target);
+                let mut cfg = self.config();
+                let id = format!(
+                    "rule-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis())
+                );
+                cfg.routing_rules.push(faderust_core::config::RoutingRule {
+                    id,
+                    enabled: true,
+                    matcher,
+                    target_group,
+                });
+                let auto_park = cfg.auto_park_routed;
+                if let Err(e) =
+                    faderust_core::save_routing_rules(cfg.routing_rules, auto_park, &self.core)
+                {
+                    self.say("error", e);
+                } else {
+                    self.rule_value.clear();
+                }
+            }
+            Edit::ToggleRule(idx, enabled) => {
+                let mut cfg = self.config();
+                if let Some(rule) = cfg.routing_rules.get_mut(idx) {
+                    rule.enabled = enabled;
+                    let auto_park = cfg.auto_park_routed;
+                    if let Err(e) =
+                        faderust_core::save_routing_rules(cfg.routing_rules, auto_park, &self.core)
+                    {
+                        self.say("error", e);
+                    }
+                }
+            }
+            Edit::RemoveRule(idx) => {
+                let mut cfg = self.config();
+                if idx < cfg.routing_rules.len() {
+                    cfg.routing_rules.remove(idx);
+                    let auto_park = cfg.auto_park_routed;
+                    if let Err(e) =
+                        faderust_core::save_routing_rules(cfg.routing_rules, auto_park, &self.core)
+                    {
+                        self.say("error", e);
+                    }
+                }
+            }
+            Edit::AutoParkRouted(on) => {
+                let cfg = self.config();
+                if let Err(e) =
+                    faderust_core::save_routing_rules(cfg.routing_rules, on, &self.core)
+                {
+                    self.say("error", e);
+                }
+            }
+            Edit::QuickSetupRouting => {
+                if let Err(e) = faderust_core::quick_setup_auto_routing(&self.core) {
+                    self.say("error", e);
+                }
+            }
+            Edit::SceneIncludeFx(on) => self.scene_include_fx = on,
+            Edit::SceneTriggerKind(k) => self.scene_trigger_kind = k,
+            Edit::SceneTriggerExe(v) => self.scene_trigger_exe = v,
+            Edit::SceneAutoSwitch(on) => {
+                let default_scene = self.config().default_scene;
+                if let Err(e) = faderust_core::set_scene_auto_switch(on, default_scene, &self.core)
+                {
+                    self.say("error", e);
+                }
+            }
+            Edit::DefaultScene(scene) => {
+                let on = self.config().auto_switch_scenes;
+                if let Err(e) = faderust_core::set_scene_auto_switch(on, scene, &self.core) {
+                    self.say("error", e);
+                }
+            }
             Edit::SavePreset => {
                 let name = std::mem::take(&mut self.new_preset);
-                match faderust_core::save_preset(name, &self.core) {
-                    Ok(()) => self.refresh_presets(),
+                let triggers = match self.scene_trigger_kind {
+                    1 => vec![faderust_core::config::SceneTrigger::ActiveGame],
+                    2 => {
+                        let exe = self.scene_trigger_exe.trim();
+                        if exe.is_empty() {
+                            vec![]
+                        } else {
+                            let exe = if exe.to_ascii_lowercase().ends_with(".exe") {
+                                exe.to_string()
+                            } else {
+                                format!("{exe}.exe")
+                            };
+                            vec![faderust_core::config::SceneTrigger::Exe(exe)]
+                        }
+                    }
+                    _ => vec![],
+                };
+                match faderust_core::save_scene(name, self.scene_include_fx, triggers, &self.core) {
+                    Ok(()) => {
+                        self.scene_trigger_exe.clear();
+                        self.refresh_presets();
+                    }
                     Err(e) => self.say("error", e),
                 }
             }
@@ -3790,6 +4316,189 @@ impl App {
             .into(),
             None => brand.into(),
         };
+        if is_opencode() && !self.mini {
+            let oc_compact = width < 820.0;
+            let oc_link = |label: String, active: bool, msg: Message| -> Element<'_, Message> {
+                button(
+                    text(label)
+                        .size(if oc_compact { 11 } else { 12 })
+                        .font(if active { BOLD } else { MONO })
+                        .color(if active { text_color() } else { muted_color() }),
+                )
+                .padding([if oc_compact { 3 } else { 4 }, if oc_compact { 5 } else { 8 }])
+                .on_press(msg)
+                .style(move |_, status| {
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: hot.then(|| Background::Color(panel_2())),
+                        text_color: if active || hot {
+                            text_color()
+                        } else {
+                            muted_color()
+                        },
+                        border: Border {
+                            color: if active { border() } else { Color::TRANSPARENT },
+                            width: 1.0,
+                            radius: 0.0.into(),
+                        },
+                        ..button::Style::default()
+                    }
+                })
+                .into()
+            };
+            let is_desk = matches!(self.view, View::Desk);
+            let is_matrix = matches!(self.view, View::Matrix);
+            let drag_msg = if dialog {
+                Message::DialogDrag
+            } else {
+                Message::Drag
+            };
+            let max_msg = if dialog {
+                Message::DialogMax
+            } else {
+                Message::ToggleMax
+            };
+            let mut bar = row![
+                iced::widget::mouse_area(
+                    text("FADERUST")
+                        .size(if oc_compact { 12 } else { 14 })
+                        .font(BOLD)
+                        .color(text_color()),
+                )
+                .on_press(drag_msg.clone())
+                .on_double_click(max_msg.clone()),
+                space().width(if oc_compact { 6 } else { 14 }),
+            ]
+            .spacing(if oc_compact { 2 } else { 4 })
+            .padding([0, if oc_compact { 8 } else { 12 }])
+            .height(42)
+            .align_y(Vertical::Center);
+            if dialog {
+                bar = bar
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Presets) {
+                            "[presets]".into()
+                        } else {
+                            "presets".into()
+                        },
+                        self.dialog == Some(Dialog::Presets),
+                        Message::Open(Some(Dialog::Presets)),
+                    ))
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Windows) {
+                            "[windows]".into()
+                        } else {
+                            "windows".into()
+                        },
+                        self.dialog == Some(Dialog::Windows),
+                        Message::Open(Some(Dialog::Windows)),
+                    ))
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Settings) {
+                            "[settings]".into()
+                        } else {
+                            "settings".into()
+                        },
+                        self.dialog == Some(Dialog::Settings),
+                        Message::Open(Some(Dialog::Settings)),
+                    ));
+            } else {
+                bar = bar
+                    .push(oc_link(
+                        if is_desk { "[desk]".into() } else { "desk".into() },
+                        is_desk,
+                        Message::SetView(View::Desk),
+                    ))
+                    .push(oc_link(
+                        if is_matrix {
+                            "[matrix]".into()
+                        } else {
+                            "matrix".into()
+                        },
+                        is_matrix,
+                        Message::SetView(View::Matrix),
+                    ))
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Presets) {
+                            "[presets]".into()
+                        } else {
+                            "presets".into()
+                        },
+                        self.dialog == Some(Dialog::Presets),
+                        Message::Open(Some(Dialog::Presets)),
+                    ))
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Windows) {
+                            "[windows]".into()
+                        } else {
+                            "windows".into()
+                        },
+                        self.dialog == Some(Dialog::Windows),
+                        Message::Open(Some(Dialog::Windows)),
+                    ))
+                    .push(oc_link(
+                        if self.dialog == Some(Dialog::Settings) {
+                            "[settings]".into()
+                        } else {
+                            "settings".into()
+                        },
+                        self.dialog == Some(Dialog::Settings),
+                        Message::Open(Some(Dialog::Settings)),
+                    ));
+                if !oc_compact {
+                    bar = bar.push(oc_link("mini".into(), false, Message::ToggleMini));
+                }
+            }
+            bar = bar
+                .push(
+                    iced::widget::mouse_area(space().width(Length::Fill).height(Length::Fill))
+                        .on_press(drag_msg)
+                        .on_double_click(max_msg),
+                )
+                .push(win(
+                    icons::Glyph::WinMin,
+                    false,
+                    if dialog {
+                        Message::DialogMin
+                    } else {
+                        Message::Minimize
+                    },
+                ))
+                .push(win(
+                    if (dialog && self.max_dialog) || (!dialog && self.max_main) {
+                        icons::Glyph::WinRestore
+                    } else {
+                        icons::Glyph::WinMax
+                    },
+                    false,
+                    if dialog {
+                        Message::DialogMax
+                    } else {
+                        Message::ToggleMax
+                    },
+                ))
+                .push(win(
+                    icons::Glyph::WinClose,
+                    true,
+                    if dialog {
+                        Message::Open(None)
+                    } else {
+                        Message::CloseRequested
+                    },
+                ));
+            return container(bar)
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(bg())),
+                    border: Border {
+                        color: border(),
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into();
+        }
         if self.mini && !dialog {
             let slim = container(
                 row![
@@ -3975,6 +4684,20 @@ impl App {
         } else {
             Self::name_label(&s.label)
         });
+        if s.device.starts_with("group:") {
+            let sub = faderust_core::router::format_group_apps(&s.routed_apps);
+            let sub_color = if s.routed_apps.is_empty() {
+                muted_color()
+            } else {
+                signal()
+            };
+            col = col.push(
+                text(sub)
+                    .size(10)
+                    .font(style::MONO)
+                    .color(sub_color),
+            );
+        }
         if self.prefs.strip_history && full {
             col = col.push(
                 Canvas::new(widgets::Sparkline {
@@ -4177,17 +4900,18 @@ impl App {
 
     /// The switchable building blocks of the faders.
     fn parts(&self) -> fader::Parts {
-        // Paper is drawn like ink on paper: flat square caps, thin tracks and
-        // one meter colour, unless the user has chosen otherwise.
+        // Paper and OpenCode designs stay flat: square caps, single-color
+        // meters and no glow unless explicitly overridden.
         let ink = self.prefs.mode == "paper";
+        let oc = matches!(self.prefs.mode.as_str(), "opencode" | "opencode-light");
         fader::Parts {
-            segments: self.prefs.meter_segments,
+            segments: self.prefs.meter_segments && !oc,
             peak: !self.prefs.peak_off,
-            zero_mark: self.prefs.zero_mark,
-            square_cap: self.prefs.cap_square || ink,
+            zero_mark: self.prefs.zero_mark || oc,
+            square_cap: self.prefs.cap_square || ink || oc,
             scale: !self.prefs.scale_off,
-            glow: !self.prefs.glow_off,
-            one_color: self.prefs.one_color || ink,
+            glow: !self.prefs.glow_off && !oc,
+            one_color: self.prefs.one_color || ink || oc,
             accent_cap: self.prefs.accent_cap,
             cap_value: !self.prefs.cap_value_off,
             thin_track: self.prefs.thin_track || ink,
@@ -4360,7 +5084,7 @@ impl App {
                         hairline()
                     },
                     width: 1.0,
-                    radius: 8.0.into(),
+                    radius: card_radius().into(),
                 },
                 ..container::Style::default()
             })
@@ -4368,6 +5092,47 @@ impl App {
     }
 
     fn chips(routes: &[bool], strip: Option<usize>, narrow: bool) -> Element<'static, Message> {
+        if is_opencode() {
+            let chips = row((0..routes.len()).map(|o| {
+                let on = routes[o];
+                let num = if o == SAMPLE { 1 } else { o + 1 };
+                let label = if narrow {
+                    if on {
+                        format!("[{}]", num)
+                    } else {
+                        format!(" {}", num)
+                    }
+                } else if on {
+                    format!("[x]A{}", num)
+                } else {
+                    format!("[ ]A{}", num)
+                };
+                let b = button(
+                    text(label)
+                        .size(if narrow { 10 } else { 10 })
+                        .font(if on { BOLD } else { MONO })
+                        .color(if on { signal() } else { muted_color() })
+                        .center(),
+                )
+                .padding([2, 2])
+                .style(move |_, status| {
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: hot.then(|| Background::Color(panel_2())),
+                        text_color: if on { signal() } else { muted_color() },
+                        border: Border::default(),
+                        ..button::Style::default()
+                    }
+                });
+                match strip {
+                    Some(i) => b.on_press(Message::Route(i, o)),
+                    None => b,
+                }
+                .into()
+            }))
+            .spacing(if narrow { 2 } else { 3 });
+            return container(chips).center_x(Length::Fill).into();
+        }
         let chips = row((0..routes.len()).map(|o| {
             let on = routes[o];
             let b = button(
@@ -4478,30 +5243,136 @@ impl App {
                     hint,
                 )
             };
-            let mute = button(Self::key_icon(
-                icons::Glyph::Mute,
-                if s.muted {
-                    Look::Danger
+            let mute = if is_opencode() {
+                let mute_lbl = if narrow {
+                    if s.muted { "[x]" } else { "[ ]" }
+                } else if s.muted {
+                    "[x] mute"
                 } else {
-                    Look::Secondary
-                },
-            ))
-            .width(Length::Fill)
-            .height(28)
-            .padding(0)
-            .on_press(Message::Mute(i))
-            .style(mute_style(s.muted));
-            let mut r = row![
-                dialogs::tip(mute, "Stumm"),
+                    "[ ] mute"
+                };
+                button(
+                    text(mute_lbl)
+                        .size(10)
+                        .font(if s.muted { BOLD } else { MONO })
+                        .color(if s.muted { rgb(15, 0, 0) } else { text_color() })
+                        .center(),
+                )
+                .width(Length::Fill)
+                .height(26)
+                .padding(0)
+                .on_press(Message::Mute(i))
+                .style(move |_, status| {
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: Some(Background::Color(if s.muted {
+                            amber()
+                        } else if hot {
+                            mix(panel_2(), text_color(), 0.08)
+                        } else {
+                            panel_2()
+                        })),
+                        text_color: if s.muted { rgb(15, 0, 0) } else { text_color() },
+                        border: Border {
+                            color: if s.muted { amber() } else { border() },
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..button::Style::default()
+                    }
+                })
+            } else {
+                button(Self::key_icon(
+                    icons::Glyph::Mute,
+                    if s.muted {
+                        Look::Danger
+                    } else {
+                        Look::Secondary
+                    },
+                ))
+                .width(Length::Fill)
+                .height(28)
+                .padding(0)
+                .on_press(Message::Mute(i))
+                .style(mute_style(s.muted))
+            };
+            let db_line: Element<'_, Message> = if is_opencode() {
+                let db_txt = if s.muted {
+                    "MUTED".to_string()
+                } else if s.db <= scale::OFF {
+                    "-∞ dB".to_string()
+                } else {
+                    format!("{:+.1} dB", s.db)
+                };
+                text(db_txt)
+                    .size(11)
+                    .font(BOLD)
+                    .color(if s.muted { amber() } else { text_color() })
+                    .center()
+                    .into()
+            } else {
+                space().height(0).into()
+            };
+            let fx_btn: Element<'_, Message> = if is_opencode() {
+                let fx_on = self.fx.get(i).is_some_and(|f| {
+                    f.echo
+                        || f.gate
+                        || f.eq.iter().any(|&v| v.abs() > 0.01)
+                        || f.comp
+                        || f.limiter
+                        || f.reverb
+                        || f.denoise
+                });
+                dialogs::tip(
+                    button(
+                        text(if narrow {
+                            if fx_on { "fx+" } else { "fx" }
+                        } else if fx_on {
+                            "[+] fx"
+                        } else {
+                            "[-] fx"
+                        })
+                            .size(10)
+                            .font(if fx_on { BOLD } else { MONO })
+                            .color(if fx_on { Color::WHITE } else { muted_color() })
+                            .center(),
+                    )
+                    .width(Length::Fill)
+                    .height(26)
+                    .padding(0)
+                    .on_press(Message::Open(Some(Dialog::Fx(i))))
+                    .style(move |_, status| {
+                        let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: Some(Background::Color(if fx_on {
+                                accent()
+                            } else if hot {
+                                mix(panel_2(), text_color(), 0.08)
+                            } else {
+                                panel_2()
+                            })),
+                            text_color: if fx_on { Color::WHITE } else { muted_color() },
+                            border: Border {
+                                color: if fx_on { accent() } else { border() },
+                                width: 1.0,
+                                radius: 4.0.into(),
+                            },
+                            ..button::Style::default()
+                        }
+                    }),
+                    "Effekte",
+                )
+            } else {
                 cell(
                     icons::Glyph::Sliders,
                     Message::Open(Some(Dialog::Fx(i))),
                     Look::Secondary,
-                    "Effekte"
-                ),
-            ]
-            .spacing(3)
-            .align_y(Vertical::Center);
+                    "Effekte",
+                )
+            };
+            let mut r = row![dialogs::tip(mute, "Stumm"), fx_btn]
+                .spacing(3)
+                .align_y(Vertical::Center);
             if self.prefs.echo_button {
                 let on = self.fx.get(i).is_some_and(|f| f.echo);
                 r = r.push(cell(
@@ -4515,7 +5386,14 @@ impl App {
                     },
                 ));
             }
-            r.into()
+            if is_opencode() {
+                column![db_line, r]
+                    .spacing(4)
+                    .align_x(Horizontal::Center)
+                    .into()
+            } else {
+                r.into()
+            }
         } else {
             column![Self::mute_button(s.muted, Message::Mute(i), "MUTE"), foot]
                 .spacing(8)
@@ -4574,6 +5452,95 @@ impl App {
 
     fn master(&self, o: usize) -> Element<'_, Message> {
         self.master_view(&self.outs[o], o)
+    }
+
+    /// Inline COMP & LIM mini rotary knobs shown above the output fader.
+    fn master_dynamics(&self, o: usize) -> Element<'_, Message> {
+        let fx = if o == SAMPLE {
+            CoreOutputFx {
+                comp_amount: 3.0,
+                limiter: true,
+                limiter_ceiling_db: -1.5,
+                ..CoreOutputFx::default()
+            }
+        } else {
+            self.out_fx.get(o).copied().unwrap_or_default()
+        };
+        let slim = self.slim();
+        let sz = if slim { 40.0 } else { 44.0 };
+        let comp_active = fx.comp_amount > 0.0;
+        let lim_active = fx.limiter;
+
+        let comp_knob = Canvas::new(widgets::Knob {
+            value: fx.comp_amount,
+            min: 0.0,
+            max: 10.0,
+            step: 0.5,
+            active: comp_active,
+            compact: true,
+            on_reset: Some(Message::Edit(Edit::OutComp(o, 0.0))),
+            on_change: Box::new(move |v| Message::Edit(Edit::OutComp(o, (v * 10.0).round() / 10.0))),
+        })
+        .width(sz)
+        .height(sz);
+        let lim_knob = Canvas::new(widgets::Knob {
+            value: fx.limiter_ceiling_db,
+            min: -12.0,
+            max: 0.0,
+            step: 0.5,
+            active: lim_active,
+            compact: true,
+            on_reset: Some(Message::Edit(Edit::OutLimiterReset(o))),
+            on_change: Box::new(move |v| {
+                Message::Edit(Edit::OutLimiterCeiling(o, (v * 2.0).round() / 2.0))
+            }),
+        })
+        .width(sz)
+        .height(sz);
+
+        let comp_tip = if comp_active {
+            format!("Comp {:.1} — Right-click or double-click to reset", fx.comp_amount)
+        } else {
+            "Comp OFF (0–10 boosts quiet speech) — Drag or scroll".into()
+        };
+        let lim_tip = if lim_active {
+            format!(
+                "Limit {:.1} dB — Right-click or double-click to reset",
+                fx.limiter_ceiling_db
+            )
+        } else {
+            "Limit OFF — Drag or scroll below 0 dB to engage".into()
+        };
+
+        let comp_col = dialogs::tip(
+            column![
+                comp_knob,
+                text("COMP")
+                    .size(9)
+                    .font(MONO)
+                    .color(if comp_active { text_color() } else { muted_color() }),
+            ]
+            .spacing(1)
+            .align_x(Horizontal::Center),
+            comp_tip,
+        );
+        let lim_col = dialogs::tip(
+            column![
+                lim_knob,
+                text("LIM")
+                    .size(9)
+                    .font(MONO)
+                    .color(if lim_active { text_color() } else { muted_color() }),
+            ]
+            .spacing(1)
+            .align_x(Horizontal::Center),
+            lim_tip,
+        );
+
+        let knobs = row![comp_col, lim_col]
+            .spacing(if slim { 4 } else { 6 })
+            .align_y(Vertical::Center);
+        container(knobs).center_x(Length::Fill).into()
     }
 
     /// An output strip; `o` is its index, or [`SAMPLE`] in the design preview.
@@ -4643,31 +5610,201 @@ impl App {
                     Self::note(o, &m.note, m.note_on)
                 },
                 tag,
+                if self.is_mini() {
+                    Element::from(space().height(0))
+                } else {
+                    self.master_dynamics(o)
+                },
                 fader,
                 self.value_line(m.db, m.muted, false, self.slim(), false),
-                if self.prefs.button_row && !self.is_mini() {
+                if is_opencode() && !self.is_mini() {
+                    Element::from(
+                        row![
+                            button(
+                                text(if m.muted { "[x]" } else { "[ ]" })
+                                    .size(11)
+                                    .font(if m.muted { BOLD } else { MONO })
+                                    .color(if m.muted { rgb(15, 0, 0) } else { text_color() })
+                                    .center(),
+                            )
+                            .width(Length::Fill)
+                            .height(26)
+                            .padding(0)
+                            .on_press(Message::MasterMute(o))
+                            .style(move |_, status| {
+                                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                                button::Style {
+                                    background: Some(Background::Color(if m.muted {
+                                        amber()
+                                    } else if hot {
+                                        mix(panel_2(), text_color(), 0.08)
+                                    } else {
+                                        panel_2()
+                                    })),
+                                    text_color: if m.muted { rgb(15, 0, 0) } else { text_color() },
+                                    border: Border {
+                                        color: if m.muted { amber() } else { border() },
+                                        width: 1.0,
+                                        radius: 4.0.into(),
+                                    },
+                                    ..button::Style::default()
+                                }
+                            }),
+                            button(
+                                text("fx")
+                                    .size(11)
+                                    .font(MONO)
+                                    .color(text_color())
+                                    .center(),
+                            )
+                            .width(34)
+                            .height(26)
+                            .padding(0)
+                            .on_press(Message::Open(Some(Dialog::OutFx(o))))
+                            .style(key(Look::Secondary)),
+                            button(
+                                text(if m.recording { "● REC" } else { "rec" })
+                                    .size(10)
+                                    .font(if m.recording { BOLD } else { MONO })
+                                    .color(if m.recording {
+                                        rgb(15, 0, 0)
+                                    } else {
+                                        muted_color()
+                                    })
+                                    .center(),
+                            )
+                            .width(44)
+                            .height(26)
+                            .padding(0)
+                            .on_press(Message::ToggleRecord(o))
+                            .style(move |_, status| {
+                                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                                button::Style {
+                                    background: Some(Background::Color(if m.recording {
+                                        danger()
+                                    } else if hot {
+                                        mix(panel_2(), text_color(), 0.08)
+                                    } else {
+                                        panel_2()
+                                    })),
+                                    text_color: if m.recording {
+                                        rgb(15, 0, 0)
+                                    } else {
+                                        muted_color()
+                                    },
+                                    border: Border {
+                                        color: if m.recording { danger() } else { border() },
+                                        width: 1.0,
+                                        radius: 4.0.into(),
+                                    },
+                                    ..button::Style::default()
+                                }
+                            }),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                    )
+                } else if self.prefs.button_row && !self.is_mini() {
                     // Same height as the one-row keys of the strips.
                     Element::from(
-                        button(Self::key_icon(
-                            icons::Glyph::Mute,
-                            if m.muted {
-                                Look::Danger
-                            } else {
-                                Look::Secondary
-                            },
-                        ))
-                        .width(Length::Fill)
-                        .height(28)
-                        .padding(0)
-                        .on_press(Message::MasterMute(o))
-                        .style(mute_style(m.muted)),
+                        row![
+                            button(Self::key_icon(
+                                icons::Glyph::Mute,
+                                if m.muted {
+                                    Look::Danger
+                                } else {
+                                    Look::Secondary
+                                },
+                            ))
+                            .width(Length::Fill)
+                            .height(28)
+                            .padding(0)
+                            .on_press(Message::MasterMute(o))
+                            .style(mute_style(m.muted)),
+                            dialogs::tip(
+                                button(Self::key_icon(icons::Glyph::Sliders, Look::Secondary))
+                                    .width(28)
+                                    .height(28)
+                                    .padding(0)
+                                    .on_press(Message::Open(Some(Dialog::OutFx(o))))
+                                    .style(key(Look::Secondary)),
+                                "Output Effects",
+                            ),
+                            dialogs::tip(
+                                button(
+                                    text(if m.recording { "■" } else { "●" })
+                                        .size(12)
+                                        .color(if m.recording {
+                                            Color::WHITE
+                                        } else {
+                                            danger()
+                                        })
+                                        .center(),
+                                )
+                                .width(28)
+                                .height(28)
+                                .padding(0)
+                                .on_press(Message::ToggleRecord(o))
+                                .style(if m.recording {
+                                    key(Look::Danger)
+                                } else {
+                                    key(Look::Secondary)
+                                }),
+                                if m.recording {
+                                    "Stop recording"
+                                } else {
+                                    "Start recording"
+                                },
+                            ),
+                        ]
+                        .spacing(4),
                     )
                 } else {
                     column![
                         Self::mute_button(m.muted, Message::MasterMute(o), "MUTE"),
-                        space().height(if self.is_mini() { 0 } else { 24 }),
+                        if self.is_mini() {
+                            Element::from(space().height(0))
+                        } else {
+                            row![
+                                button(
+                                    text("FX")
+                                        .size(10)
+                                        .font(BOLD)
+                                        .color(text_color())
+                                        .center(),
+                                )
+                                .width(Length::Fill)
+                                .height(22)
+                                .padding(0)
+                                .on_press(Message::Open(Some(Dialog::OutFx(o))))
+                                .style(key(Look::Secondary)),
+                                button(
+                                    text(if m.recording { "STOP" } else { "REC" })
+                                        .size(10)
+                                        .font(BOLD)
+                                        .color(if m.recording {
+                                            Color::WHITE
+                                        } else {
+                                            danger()
+                                        })
+                                        .center(),
+                                )
+                                .width(Length::Fill)
+                                .height(22)
+                                .padding(0)
+                                .on_press(Message::ToggleRecord(o))
+                                .style(if m.recording {
+                                    key(Look::Danger)
+                                } else {
+                                    key(Look::Secondary)
+                                }),
+                            ]
+                            .spacing(4)
+                            .width(Length::Fill)
+                            .into()
+                        },
                     ]
-                    .spacing(8)
+                    .spacing(6)
                     .align_x(Horizontal::Center)
                     .into()
                 },
@@ -5094,9 +6231,15 @@ impl App {
                         .size(12)
                         .font(BOLD)
                         .color(text_color()),
-                    text(if s.program { "Programm" } else { "Gerät" })
-                        .size(11)
-                        .color(muted_color()),
+                    text(if s.device.starts_with("group:") {
+                        faderust_core::router::format_group_apps(&s.routed_apps)
+                    } else if s.program {
+                        "Program".into()
+                    } else {
+                        "Device".into()
+                    })
+                    .size(11)
+                    .color(muted_color()),
                 ]
                 .spacing(1),
             )
@@ -5182,7 +6325,7 @@ impl App {
             border: Border {
                 color: border(),
                 width: 1.0,
-                radius: 8.0.into(),
+                radius: card_radius().into(),
             },
             ..container::Style::default()
         })
@@ -5305,12 +6448,64 @@ impl App {
             View::Matrix => self.matrix(),
         };
         let toast = self.toasts();
+        let oc_bar: Element<'_, Message> = if is_opencode() && !self.mini {
+            let rec_cfg = self.config().record_dir;
+            let rec_dir = if rec_cfg.is_empty() {
+                "[not set]".to_string()
+            } else {
+                rec_cfg
+            };
+            let fmt = self.record_format.label();
+            let show_hints = self.size_keep.map_or(true, |s| s.width >= 860.0);
+            let mut bar = row![
+                text(format!("> rec_dir: {}   format: {}", rec_dir, fmt))
+                    .size(11)
+                    .font(MONO)
+                    .color(text_color()),
+            ]
+            .padding([8, 14])
+            .align_y(Vertical::Center);
+            if show_hints {
+                bar = bar
+                    .push(space().width(Length::Fill))
+                    .push(
+                        text("desk/matrix  ·  mute  ·  record  ·  fx")
+                            .size(11)
+                            .font(MONO)
+                            .color(muted_color()),
+                    );
+            }
+            container(
+                container(bar)
+                    .width(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(panel_2())),
+                        border: Border {
+                            color: border(),
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..container::Style::default()
+                    }),
+            )
+            .padding([0, 10])
+            .width(Length::Fill)
+            .into()
+        } else {
+            space().height(0).into()
+        };
         let page = column![
             self.titlebar(false),
             container(body)
                 .padding(10)
                 .width(Length::Fill)
                 .height(Length::Fill),
+            oc_bar,
+            if is_opencode() && !self.mini {
+                Element::from(space().height(8))
+            } else {
+                space().height(0).into()
+            },
         ];
         let page = container(page)
             .width(Length::Fill)
@@ -5523,9 +6718,14 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let moving = self.strips.iter().any(|s| gliding(s.pos, s.db))
             || self.outs.iter().any(|m| gliding(m.pos, m.db));
-        let every = if shell::is_visible(&self.visible) || self.popup_id.is_some() {
-            // Faster while a fader glides, so the movement is fluid.
-            if moving {
+        let active = self.is_render_active();
+        let focused = self.focused_win.is_some();
+        let every = if active {
+            if !focused {
+                // Optional slow live meters (~5 FPS) on secondary monitors.
+                200
+            } else if moving {
+                // Faster while a fader glides, so the movement is fluid.
                 11
             } else if self.quiet() {
                 // Nothing plays and nothing moves: redraw less often.
@@ -5534,9 +6734,10 @@ impl App {
                 33
             }
         } else {
-            250
+            // Tray or unfocused freeze mode: 0 GPU draw calls, slow tray poll only.
+            500
         };
-        let poll = if hide_closed(self.hide_after) {
+        let poll = if focused && hide_closed(self.hide_after) {
             iced::time::every(Duration::from_secs(3)).map(|_| Message::PollApps)
         } else {
             Subscription::none()
@@ -5551,6 +6752,7 @@ impl App {
                 }
                 iced::Event::Window(window::Event::Moved(p)) => Some(Message::Moved(id, p)),
                 iced::Event::Window(window::Event::Rescaled(_)) => Some(Message::Rescaled(id)),
+                iced::Event::Window(window::Event::Focused) => Some(Message::Focused(id)),
                 iced::Event::Window(window::Event::Unfocused) => Some(Message::Unfocused(id)),
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
                     iced::mouse::Button::Left,

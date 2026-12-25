@@ -573,6 +573,12 @@ mod tests {
         config.presets.push(crate::config::Preset {
             name: "A".into(),
             gains: config.gains.clone(),
+            input_mutes: vec![],
+            output_masters: vec![],
+            include_fx: false,
+            input_fx: vec![],
+            output_fx: vec![],
+            auto_triggers: vec![],
         });
         assert!(!state.matches(&config));
         let state = State::of(&config);
@@ -740,12 +746,22 @@ mod tests {
                 buffer_ms: 60,
                 master: Default::default(),
                 release_secs: 30,
+                fx: Default::default(),
+                exclusive: false,
             }],
             gains: vec![],
             presets: vec![],
             usb_cable: false,
             usb_cables: 1,
             sounds: Vec::new(),
+            record_dir: String::new(),
+            record_format: Default::default(),
+            hq_drift: false,
+            routing_rules: Vec::new(),
+            auto_park_routed: true,
+            active_scene: None,
+            default_scene: None,
+            auto_switch_scenes: false,
         }
         .normalized();
         let json = serde_json::to_value(Push::State(&State::of(&config))).unwrap();

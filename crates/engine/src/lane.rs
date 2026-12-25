@@ -46,6 +46,9 @@ pub struct LaneSpec {
     pub output_rate: u32,
     /// Ring buffer fill the drift control aims for, in milliseconds.
     pub target_ms: u32,
+    /// Use full 256-tap Sinc resampling even for same-rate drift correction
+    /// (eliminates the ~-1.4 dB roll-off at 18 kHz at higher CPU cost).
+    pub hq_drift: bool,
 }
 
 /// Creates both ends of a lane. The producer goes to the input callback,
@@ -79,14 +82,15 @@ pub fn lane(spec: LaneSpec, stats: Arc<LaneStats>) -> (Producer<f32>, Lane) {
 }
 
 /// The resampler of a lane: a cheap polynomial where only drift is
-/// corrected, a long sinc filter where the rate really changes.
+/// corrected (unless `hq_drift` is enabled), a long sinc filter where the rate
+/// really changes or HQ drift is requested.
 fn make_resampler(spec: &LaneSpec) -> Async<f32> {
     let ratio = spec.output_rate as f64 / spec.input_rate as f64;
     let max_rel = 1.0 + 2.0 * MAX_CORRECTION;
-    if spec.input_rate == spec.output_rate {
+    if spec.input_rate == spec.output_rate && !spec.hq_drift {
         // Only drift to correct: a polynomial costs a quarter of the sinc.
         // Under drift it dulls the top octave a little (about -1.4 dB at
-        // 18 kHz with the septic), which a sinc would avoid.
+        // 18 kHz with the septic), which a sinc avoids when `hq_drift` is on.
         Async::new_poly(
             ratio,
             max_rel,
@@ -96,10 +100,8 @@ fn make_resampler(spec: &LaneSpec) -> Async<f32> {
             FixedAsync::Output,
         )
     } else {
-        // Real rate conversion (e.g. 44.1 -> 48 kHz) needs anti-aliasing. A
-        // long filter keeps the top octave: 64 taps lost 1.8 dB at 18 kHz and
-        // 20 dB at 20 kHz, 256 taps are flat up to 20 kHz (measured by
-        // `rate_conversion_keeps_the_top_octave`) for little extra CPU.
+        // Real rate conversion (e.g. 44.1 -> 48 kHz) or HQ drift correction
+        // uses a 256-tap Sinc filter to keep the top octave flat to 20 kHz.
         let params = SincInterpolationParameters::new(SINC_TAPS, WindowFunction::Blackman2)
             .oversampling_factor(SINC_OVERSAMPLING)
             .interpolation(SincInterpolationType::Cubic);
@@ -276,6 +278,7 @@ mod tests {
             input_rate: RATE,
             output_rate: RATE,
             target_ms: 20,
+            hq_drift: false,
         };
         let (producer, lane) = lane(spec, Arc::clone(&stats));
         (producer, lane, stats)
@@ -350,11 +353,12 @@ mod tests {
 
     /// Gain and residual of a sine of `freq` Hz converted from `rin` to `rout`
     /// by the lane's resampler alone (no drift control).
-    fn convert_sine(rin: f64, rout: f64, freq: f64) -> (f64, f64) {
+    fn convert_sine(rin: f64, rout: f64, freq: f64, hq_drift: bool) -> (f64, f64) {
         let spec = LaneSpec {
             input_rate: rin as u32,
             output_rate: rout as u32,
             target_ms: 50,
+            hq_drift,
         };
         let mut rs = make_resampler(&spec);
         let two_pi = 2.0 * std::f64::consts::PI;
@@ -405,7 +409,7 @@ mod tests {
     fn rate_conversion_keeps_the_top_octave() {
         for (rin, rout) in [(44_100.0, 48_000.0), (48_000.0, 44_100.0)] {
             for freq in [1_000.0, 10_000.0, 18_000.0, 20_000.0] {
-                let (gain_db, residual_db) = convert_sine(rin, rout, freq);
+                let (gain_db, residual_db) = convert_sine(rin, rout, freq, false);
                 assert!(
                     gain_db.abs() < 0.2,
                     "{rin}->{rout} at {freq} Hz: gain {gain_db:.2} dB"
@@ -415,6 +419,21 @@ mod tests {
                     "{rin}->{rout} at {freq} Hz: residual {residual_db:.1} dB"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hq_drift_keeps_the_top_octave_flat() {
+        for freq in [1_000.0, 10_000.0, 18_000.0, 20_000.0] {
+            let (gain_db, residual_db) = convert_sine(48_000.0, 48_000.0, freq, true);
+            assert!(
+                gain_db.abs() < 0.2,
+                "48k->48k hq_drift at {freq} Hz: gain {gain_db:.2} dB"
+            );
+            assert!(
+                residual_db < -90.0,
+                "48k->48k hq_drift at {freq} Hz: residual {residual_db:.1} dB"
+            );
         }
     }
 }

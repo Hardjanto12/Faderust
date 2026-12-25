@@ -9,6 +9,7 @@ pub mod log;
 pub mod names;
 pub mod proc;
 pub mod remote;
+pub mod router;
 pub mod selftest;
 pub mod state;
 pub mod update;

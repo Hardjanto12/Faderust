@@ -101,6 +101,8 @@ const TABLE: &[(&str, &str)] = &[
     ("Terminal-Grün", "Terminal green"),
     ("Neon-Pult", "Neon desk"),
     ("Papier", "Paper"),
+    ("OpenCode TUI", "OpenCode TUI"),
+    ("OpenCode Cream", "OpenCode Cream"),
     ("Form", "Shape"),
     ("Segmente", "Segments"),
     ("Linie", "Line"),
@@ -489,11 +491,8 @@ const TABLE: &[(&str, &str)] = &[
     ("Englisch", "English"),
 ];
 
-/// The text in the current language.
+/// Translates legacy German source keys to English.
 pub fn tr(de: &str) -> String {
-    if !faderust_core::lang::is_english() {
-        return de.to_string();
-    }
     TABLE
         .iter()
         .find(|(g, _)| *g == de)

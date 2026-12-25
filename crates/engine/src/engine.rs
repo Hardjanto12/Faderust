@@ -9,13 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::backend::{AudioBackend, BackendError, DeviceInfo, StreamFormat};
+use crate::backend::{AudioBackend, BackendError, DeviceInfo, OutputMode, StreamFormat};
 use crate::duck::{InputDuck, Levels};
 use crate::fx::InputFx;
 use crate::lane::{lane, LaneSpec, LaneStats};
 use crate::matrix::MixMatrix;
 use crate::meter::PeakMeter;
 use crate::node::{DuckLink, InputCommand, InputNode, NodeHandle, OutputCommand, OutputNode};
+use crate::output_fx::OutputFx;
+use crate::recorder::Recorder;
 
 #[derive(Debug, Clone)]
 pub struct InputConfig {
@@ -33,6 +35,9 @@ pub struct OutputConfig {
     /// again when signal returns. Lets Bluetooth headphones switch to
     /// another device (multipoint) while Faderust has nothing to play.
     pub release_after: Option<Duration>,
+    /// Try opening the output in WASAPI Exclusive mode (falls back to Shared
+    /// Mode temporarily if Exclusive cannot be opened).
+    pub exclusive: bool,
 }
 
 /// A reopened output plays nothing for this long, and then the sound it
@@ -62,6 +67,8 @@ const REOPEN_FOR: Duration = Duration::from_secs(10);
 pub struct EngineConfig {
     pub inputs: Vec<InputConfig>,
     pub outputs: Vec<OutputConfig>,
+    /// Use full 256-tap Sinc resampling even for same-rate drift correction.
+    pub hq_drift: bool,
 }
 
 #[derive(Debug)]
@@ -118,6 +125,8 @@ pub enum EngineEvent {
     },
     /// An output closed after silence; it opens again with signal.
     Released { slot: usize },
+    /// Exclusive mode failed to open, so the output temporarily fell back to Shared Mode.
+    ExclusiveFallback { slot: usize, error: String },
     ConnectFailed {
         dir: Direction,
         slot: usize,
@@ -158,6 +167,9 @@ impl fmt::Display for EngineEvent {
                 write!(f, "{dir}{slot} lost ({why})")
             }
             EngineEvent::Released { slot } => write!(f, "out{slot} released (silent)"),
+            EngineEvent::ExclusiveFallback { slot, error } => {
+                write!(f, "out{slot} exclusive fallback to shared mode: {error}")
+            }
             EngineEvent::ConnectFailed { dir, slot, error } => {
                 write!(f, "{dir}{slot} could not connect: {error}")
             }
@@ -172,6 +184,8 @@ pub struct SlotState {
     pub pattern: String,
     /// The connected device and its format, if any.
     pub device: Option<(DeviceInfo, StreamFormat)>,
+    /// True when an output is currently running in Exclusive Mode.
+    pub exclusive_active: bool,
     pub meter: Arc<PeakMeter>,
     /// Stream errors since the engine started.
     pub stream_errors: Arc<AtomicU64>,
@@ -244,6 +258,11 @@ pub struct Engine<B: AudioBackend> {
     lanes: Vec<Vec<Arc<LaneStats>>>,
     /// Effect settings per input, stable across reconnections.
     fx: Vec<Arc<InputFx>>,
+    /// Effect settings per output bus, stable across reconnections.
+    out_fx: Vec<Arc<OutputFx>>,
+    /// Optional stereo WAV recorder per output bus.
+    recorders: Vec<Recorder>,
+    in_recorders: Vec<Recorder>,
     /// Ducking settings per input, stable across reconnections.
     duck: Vec<Arc<InputDuck>>,
     /// Last callback peak of every input, read by the ducked ones.
@@ -287,6 +306,7 @@ fn slot(pattern: &str) -> SlotState {
     SlotState {
         pattern: pattern.to_string(),
         device: None,
+        exclusive_active: false,
         meter: Arc::new(PeakMeter::new()),
         stream_errors: Arc::new(AtomicU64::new(0)),
     }
@@ -322,6 +342,9 @@ impl<B: AudioBackend> Engine<B> {
                 .map(|_| (0..n_out).map(|_| Arc::default()).collect())
                 .collect(),
             fx: (0..n_in).map(|_| Arc::default()).collect(),
+            out_fx: (0..n_out).map(|_| Arc::default()).collect(),
+            recorders: (0..n_out).map(|_| Recorder::new()).collect(),
+            in_recorders: (0..n_in).map(|_| Recorder::new()).collect(),
             duck: (0..n_in).map(|_| Arc::default()).collect(),
             levels: Arc::new(Levels::new(n_in)),
             idle: (0..n_out).map(|_| Idle::default()).collect(),
@@ -344,6 +367,21 @@ impl<B: AudioBackend> Engine<B> {
     /// Effect settings of `input`; changes apply while it plays.
     pub fn input_fx(&self, input: usize) -> &Arc<InputFx> {
         &self.fx[input]
+    }
+
+    /// Effect settings of `output` (6-band EQ, limiter, sync delay).
+    pub fn output_fx(&self, output: usize) -> &Arc<OutputFx> {
+        &self.out_fx[output]
+    }
+
+    /// Stereo recorder tap attached to `output`.
+    pub fn output_recorder(&self, output: usize) -> &Recorder {
+        &self.recorders[output]
+    }
+
+    /// Stereo recorder tap attached to `input` (post-FX, for multitrack recording).
+    pub fn input_recorder(&self, input: usize) -> &Recorder {
+        &self.in_recorders[input]
     }
 
     /// Ducking settings of `input`; changes apply while it plays.
@@ -425,15 +463,22 @@ impl<B: AudioBackend> Engine<B> {
             for o in 0..self.outputs.len() {
                 if self.live_out[o].is_none() && !self.idle[o].released {
                     if let Some(device) = find_device(list, &self.outputs[o].pattern) {
-                        events.push(self.connect_output(o, device));
+                        events.extend(self.connect_output(o, device));
                     }
                 }
             }
         }
-        if let Some(list) = &in_list {
-            for i in 0..self.inputs.len() {
-                if self.live_in[i].is_none() {
-                    if let Some(device) = find_device(list, &self.inputs[i].pattern) {
+        for i in 0..self.inputs.len() {
+            if self.live_in[i].is_none() {
+                let pattern = &self.inputs[i].pattern;
+                if pattern.starts_with("group:") {
+                    let device = DeviceInfo {
+                        id: pattern.clone(),
+                        name: pattern.clone(),
+                    };
+                    events.push(self.connect_input(i, device));
+                } else if let Some(list) = &in_list {
+                    if let Some(device) = find_device(list, pattern) {
                         events.push(self.connect_input(i, device));
                     }
                 }
@@ -559,8 +604,11 @@ impl<B: AudioBackend> Engine<B> {
             self.idle[o].released = false;
             return Vec::new();
         };
-        let event = self.connect_output(o, device);
-        if matches!(event, EngineEvent::ConnectFailed { .. }) {
+        let out_events = self.connect_output(o, device);
+        let failed = out_events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::ConnectFailed { .. }));
+        if failed {
             // Tried again by wake as soon as sound comes.
             let now = Instant::now();
             self.idle[o].reopen = Some((now, now));
@@ -569,7 +617,7 @@ impl<B: AudioBackend> Engine<B> {
             self.idle[o].device = None;
             self.idle[o].reopen = None;
         }
-        vec![event]
+        out_events
     }
 
     /// Reopens released outputs as soon as signal for them returns. Cheap
@@ -604,10 +652,11 @@ impl<B: AudioBackend> Engine<B> {
                 self.idle[o].released = false;
                 continue;
             };
-            let event = self.connect_output(o, device);
-            if matches!(event, EngineEvent::ConnectFailed { .. })
-                && now.duration_since(since) < REOPEN_FOR
-            {
+            let out_events = self.connect_output(o, device);
+            let failed = out_events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::ConnectFailed { .. }));
+            if failed && now.duration_since(since) < REOPEN_FOR {
                 // A Bluetooth device often needs a moment: try again soon.
                 self.idle[o].reopen = Some((now + REOPEN_EVERY, since));
             } else {
@@ -615,7 +664,7 @@ impl<B: AudioBackend> Engine<B> {
                 self.idle[o].device = None;
                 self.idle[o].reopen = None;
             }
-            events.push(event);
+            events.extend(out_events);
         }
         if !events.is_empty() {
             self.block_loops();
@@ -663,7 +712,7 @@ impl<B: AudioBackend> Engine<B> {
             return Some(LostReason::StreamError);
         }
         let (device, _) = state.device.as_ref()?;
-        if self.backend.reports_own_end(&device.id) {
+        if device.id.starts_with("group:") || self.backend.reports_own_end(&device.id) {
             return None;
         }
         match list {
@@ -672,18 +721,56 @@ impl<B: AudioBackend> Engine<B> {
         }
     }
 
-    fn connect_output(&mut self, o: usize, device: DeviceInfo) -> EngineEvent {
-        let failed = |error: BackendError| EngineEvent::ConnectFailed {
-            dir: Direction::Output,
-            slot: o,
-            error: error.0,
-        };
-        let format = match self.backend.output_format(&device.id) {
+    fn connect_output(&mut self, o: usize, device: DeviceInfo) -> Vec<EngineEvent> {
+        let want_exclusive = self.config.outputs[o].exclusive;
+        if want_exclusive {
+            match self.try_connect_output(o, &device, OutputMode::Exclusive) {
+                Ok(event) => return vec![event],
+                Err(excl_err) => {
+                    // Option A: auto-fallback temporarily to Shared Mode so audio stays alive.
+                    return match self.try_connect_output(o, &device, OutputMode::Shared) {
+                        Ok(connected) => vec![
+                            EngineEvent::ExclusiveFallback {
+                                slot: o,
+                                error: excl_err.0,
+                            },
+                            connected,
+                        ],
+                        Err(shared_err) => vec![EngineEvent::ConnectFailed {
+                            dir: Direction::Output,
+                            slot: o,
+                            error: format!(
+                                "exclusive failed ({}); shared fallback failed ({})",
+                                excl_err.0, shared_err.0
+                            ),
+                        }],
+                    };
+                }
+            }
+        }
+        match self.try_connect_output(o, &device, OutputMode::Shared) {
+            Ok(event) => vec![event],
+            Err(e) => vec![EngineEvent::ConnectFailed {
+                dir: Direction::Output,
+                slot: o,
+                error: e.0,
+            }],
+        }
+    }
+
+    fn try_connect_output(
+        &mut self,
+        o: usize,
+        device: &DeviceInfo,
+        mode: OutputMode,
+    ) -> Result<EngineEvent, BackendError> {
+        let format = match self.backend.output_format(&device.id, mode) {
             Ok(f) if f.sample_rate > 0 => f,
-            Ok(_) => return failed(BackendError("invalid sample rate".into())),
-            Err(e) => return failed(e),
+            Ok(_) => return Err(BackendError("invalid sample rate".into())),
+            Err(e) => return Err(e),
         };
         let buffer_ms = self.config.outputs[o].buffer_ms;
+        let hq_drift = self.config.hq_drift;
 
         // One lane from every connected input.
         let mut lanes = Vec::with_capacity(self.inputs.len());
@@ -696,6 +783,7 @@ impl<B: AudioBackend> Engine<B> {
                         input_rate: in_format.sample_rate,
                         output_rate: format.sample_rate,
                         target_ms: buffer_ms,
+                        hq_drift,
                     };
                     let stats = Arc::clone(&self.lanes[i][o]);
                     let (producer, lane) = lane(spec, Arc::clone(&stats));
@@ -707,19 +795,20 @@ impl<B: AudioBackend> Engine<B> {
         }
 
         let state = &self.outputs[o];
-        let (mut node, handle) =
+        let (node, handle) =
             OutputNode::new(o, lanes, Arc::clone(&self.matrix), Arc::clone(&state.meter));
+        let mut node = node
+            .with_fx(Arc::clone(&self.out_fx[o]), format.sample_rate)
+            .with_recorder(self.recorders[o].clone());
         let (flag, on_error) = error_flag(state);
         let channels = format.channels as usize;
-        let stream = match self.backend.open_output(
+        let stream = self.backend.open_output(
             &device.id,
             format,
+            mode,
             Box::new(move |data| node.render(data, channels)),
             on_error,
-        ) {
-            Ok(s) => s,
-            Err(e) => return failed(e),
-        };
+        )?;
 
         for (i, lane_input) in producers {
             if let Some(live) = &mut self.live_in[i] {
@@ -734,12 +823,13 @@ impl<B: AudioBackend> Engine<B> {
         });
         self.idle[o].releasable = self.backend.releasable(&device.id);
         self.outputs[o].device = Some((device.clone(), format));
-        EngineEvent::Connected {
+        self.outputs[o].exclusive_active = mode == OutputMode::Exclusive;
+        Ok(EngineEvent::Connected {
             dir: Direction::Output,
             slot: o,
-            device,
+            device: device.clone(),
             format,
-        }
+        })
     }
 
     fn connect_input(&mut self, i: usize, device: DeviceInfo) -> EngineEvent {
@@ -767,6 +857,7 @@ impl<B: AudioBackend> Engine<B> {
                             input_rate: format.sample_rate,
                             output_rate: out_format.sample_rate,
                             target_ms: self.config.outputs[o].buffer_ms,
+                            hq_drift: self.config.hq_drift,
                         },
                         Arc::clone(&stats),
                     );
@@ -790,6 +881,7 @@ impl<B: AudioBackend> Engine<B> {
                 matrix: Arc::clone(&self.matrix),
             },
         );
+        node = node.with_recorder(self.in_recorders[i].clone());
         let (flag, on_error) = error_flag(state);
         let channels = format.channels as usize;
         let stream = match self.backend.open_input(
@@ -826,6 +918,7 @@ impl<B: AudioBackend> Engine<B> {
             live.close();
         }
         self.outputs[o].device = None;
+        self.outputs[o].exclusive_active = false;
         // Silence measured before the loss says nothing about the device that
         // comes back (e.g. after sleep): it must not be released at once.
         self.idle[o].quiet_since = None;
@@ -895,6 +988,8 @@ mod tests {
         listings: u32,
         /// Ids whose streams refuse to open.
         broken: Vec<String>,
+        /// Ids whose Exclusive Mode open fails (Shared fallback still works).
+        exclusive_broken: Vec<String>,
         /// Makes device listings fail.
         listing_fails: bool,
     }
@@ -1069,7 +1164,7 @@ mod tests {
         fn input_format(&self, id: &str) -> Result<StreamFormat, BackendError> {
             find(&self.0.borrow().inputs, id)
         }
-        fn output_format(&self, id: &str) -> Result<StreamFormat, BackendError> {
+        fn output_format(&self, id: &str, _mode: OutputMode) -> Result<StreamFormat, BackendError> {
             find(&self.0.borrow().outputs, id)
         }
         fn open_input(
@@ -1093,11 +1188,17 @@ mod tests {
             &self,
             id: &str,
             format: StreamFormat,
+            mode: OutputMode,
             data: OutputCallback,
             error: ErrorCallback,
         ) -> Result<FakeStream, BackendError> {
             if self.0.borrow().broken.iter().any(|b| b == id) {
                 return Err(BackendError(format!("{id} busy")));
+            }
+            if mode == OutputMode::Exclusive
+                && self.0.borrow().exclusive_broken.iter().any(|b| b == id)
+            {
+                return Err(BackendError(format!("{id} exclusive denied (-2004287474)")));
             }
             let mut s = self.0.borrow_mut();
             s.out_streams.insert(id.to_string(), (data, error, format));
@@ -1128,8 +1229,10 @@ mod tests {
                     device: d.to_string(),
                     buffer_ms: *ms,
                     release_after: None,
+                    exclusive: false,
                 })
                 .collect(),
+            hq_drift: false,
         }
     }
 
@@ -1740,5 +1843,46 @@ mod tests {
         assert_eq!(find_device(&devices, "buds").unwrap().id, "{2}");
         assert_eq!(find_device(&devices, "{1}").unwrap().name, "USB Microphone");
         assert!(find_device(&devices, "ps5").is_none());
+    }
+
+    #[test]
+    fn exclusive_output_falls_back_to_shared_and_retries_on_reconnect() {
+        let b = FakeBackend::default();
+        b.plug_input("mic", 48_000, 1);
+        b.plug_output("dac", 48_000, 2);
+        b.plug_output("spkr", 48_000, 2);
+        b.0.borrow_mut().exclusive_broken.push("{dac}".into());
+
+        let mut cfg = config(&["mic"], &[("dac", 20), ("spkr", 20)]);
+        cfg.outputs[0].exclusive = true;
+        let mut engine = Engine::new(b.clone(), cfg).unwrap();
+
+        let events = engine.maintain();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::ExclusiveFallback { slot: 0, .. })),
+            "expected ExclusiveFallback, got {events:?}"
+        );
+        assert!(engine.outputs()[0].device.is_some());
+        assert!(!engine.outputs()[0].exclusive_active);
+        assert!(engine.outputs()[1].device.is_some());
+
+        // Simulate hotplug after exclusive mode becomes available again.
+        b.0.borrow_mut().exclusive_broken.clear();
+        b.unplug("dac");
+        let _ = engine.maintain();
+        assert!(engine.outputs()[0].device.is_none());
+        assert!(engine.outputs()[1].device.is_some());
+
+        b.plug_output("dac", 48_000, 2);
+        let events = engine.maintain();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::ExclusiveFallback { .. })),
+            "expected clean Exclusive reconnect, got {events:?}"
+        );
+        assert!(engine.outputs()[0].exclusive_active);
     }
 }

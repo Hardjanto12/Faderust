@@ -35,6 +35,9 @@ fn ctl<'a>(
             min: *range.start(),
             max: *range.end(),
             step,
+            active: true,
+            compact: false,
+            on_reset: None,
             on_change: Box::new(on_change),
         })
         .width(64)
@@ -65,28 +68,27 @@ fn card<'a>(
     title: impl Into<String>,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    container(
-        column![
-            text(tr(&title.into()).to_uppercase())
-                .size(12)
-                .font(BOLD)
-                .color(muted_color()),
-            content.into()
-        ]
-        .spacing(10),
-    )
-    .padding(14)
-    .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(card_bg())),
-        border: Border {
-            color: border(),
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..container::Style::default()
-    })
-    .into()
+    let mut heading = text(tr(&title.into()).to_uppercase())
+        .size(12)
+        .color(muted_color());
+    if is_opencode() {
+        heading = heading.font(MONO);
+    } else {
+        heading = heading.font(BOLD);
+    }
+    container(column![heading, content.into()].spacing(10))
+        .padding(14)
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(card_bg())),
+            border: Border {
+                color: border(),
+                width: 1.0,
+                radius: if is_opencode() { 0.0 } else { 4.0 }.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 /// One column of cards; the portions set how wide it is next to the others.
@@ -152,7 +154,12 @@ fn opts<'a>(items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
 }
 
 fn hint(label: impl Into<String>) -> Element<'static, Message> {
-    text(label.into()).size(12).color(muted_color()).into()
+    let t = text(label.into()).size(12).color(muted_color());
+    if is_opencode() {
+        t.font(MONO).into()
+    } else {
+        t.into()
+    }
 }
 
 fn btn(label: impl Into<String>, msg: Message, primary: bool) -> Element<'static, Message> {
@@ -161,7 +168,13 @@ fn btn(label: impl Into<String>, msg: Message, primary: bool) -> Element<'static
     } else {
         Look::Secondary
     };
-    button(text(label.into()).size(13).color(look_text(look)))
+    let mut t = text(label.into()).size(12).color(look_text(look));
+    if is_opencode() {
+        t = t.font(MONO);
+    } else {
+        t = t.size(13);
+    }
+    button(t)
         .padding([6, 14])
         .on_press(msg)
         .style(flat(look))
@@ -300,6 +313,7 @@ fn no_footer() -> Element<'static, Message> {
 pub fn view(app: &App, d: Dialog) -> Element<'_, Message> {
     match d {
         Dialog::Fx(i) => fx(app, i),
+        Dialog::OutFx(o) => out_fx(app, o),
         Dialog::Apps => apps(app),
         Dialog::Presets => presets(app),
         Dialog::Windows => windows(app),
@@ -468,7 +482,7 @@ fn fx(app: &App, i: usize) -> Element<'_, Message> {
                 .on_toggle(move |v| edit(Edit::Denoise(i, v))),
             hint("Filtert Tastatur, Lüfter und Rauschen aus der Stimme."),
             row![
-                container(text("Stärke").size(13).color(text_color())).width(150),
+                container(text("Strength").size(13).color(text_color())).width(150),
                 segmented(
                     [("Leicht", 0.4_f32), ("Mittel", 0.7), ("Stark", 1.0)]
                         .into_iter()
@@ -508,7 +522,13 @@ fn fx(app: &App, i: usize) -> Element<'_, Message> {
     let eq_card = card(
         "EQ",
         column![
-            eq_style,
+            row![
+                eq_style,
+                space().width(Length::Fill),
+                btn("Reset EQ", edit(Edit::EqReset(i)), false),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
             row![
                 eq_scale,
                 band(0, "Bass", "120 Hz"),
@@ -567,18 +587,433 @@ fn fx(app: &App, i: usize) -> Element<'_, Message> {
         ]
         .spacing(8),
     );
-    let body = row![
-        cards(1, vec![denoise_card, low_cut_card, eq_card]),
-        cards(1, vec![gate_card, echo_card, card("Ducking", duck(app, i))]),
-    ]
-    .spacing(12)
-    .align_y(Vertical::Top);
+    let comp_card = card(
+        "Compressor",
+        column![
+            check(f.comp)
+                .label("Compressor enabled")
+                .on_toggle(move |v| edit(Edit::Comp(i, v))),
+            echo_row(
+                "Threshold",
+                format!("{:.0} dB", f.comp_threshold_db),
+                ctl(app, -60.0..=0.0, f.comp_threshold_db, 1.0, move |v| edit(
+                    Edit::CompThreshold(i, v.round())
+                ))
+            ),
+            echo_row(
+                "Ratio",
+                format!("{:.1}:1", f.comp_ratio),
+                ctl(app, 1.0..=20.0, f.comp_ratio, 0.5, move |v| edit(
+                    Edit::CompRatio(i, (v * 2.0).round() / 2.0)
+                ))
+            ),
+            echo_row(
+                "Attack",
+                format!("{:.1} ms", f.comp_attack_ms),
+                ctl(app, 0.5..=100.0, f.comp_attack_ms, 0.5, move |v| edit(
+                    Edit::CompAttack(i, (v * 2.0).round() / 2.0)
+                ))
+            ),
+            echo_row(
+                "Release",
+                format!("{:.0} ms", f.comp_release_ms),
+                ctl(app, 10.0..=1000.0, f.comp_release_ms, 10.0, move |v| edit(
+                    Edit::CompRelease(i, (v / 10.0).round() * 10.0)
+                ))
+            ),
+            echo_row(
+                "Makeup",
+                format!("{:+.1} dB", f.comp_makeup_db),
+                ctl(app, 0.0..=24.0, f.comp_makeup_db, 0.5, move |v| edit(
+                    Edit::CompMakeup(i, (v * 2.0).round() / 2.0)
+                ))
+            ),
+            hint("Evens out quiet and loud passages of the signal."),
+        ]
+        .spacing(8),
+    );
+    let limiter_card = card(
+        "Limiter",
+        column![
+            check(f.limiter)
+                .label("Peak limiter enabled")
+                .on_toggle(move |v| edit(Edit::Limiter(i, v))),
+            echo_row(
+                "Ceiling",
+                format!("{:.1} dB", f.limiter_ceiling_db),
+                ctl(app, -12.0..=0.0, f.limiter_ceiling_db, 0.5, move |v| edit(
+                    Edit::LimiterCeiling(i, (v * 2.0).round() / 2.0)
+                ))
+            ),
+            hint("Prevents clipping above the set ceiling level."),
+        ]
+        .spacing(8),
+    );
+    let reverb_card = card(
+        "Reverb",
+        column![
+            check(f.reverb)
+                .label("Reverb effect")
+                .on_toggle(move |v| edit(Edit::Reverb(i, v))),
+            echo_row(
+                "Room",
+                format!("{:.0} %", f.reverb_room * 100.0),
+                ctl(app, 0.0..=1.0, f.reverb_room, 0.05, move |v| edit(
+                    Edit::ReverbRoom(i, (v * 20.0).round() / 20.0)
+                ))
+            ),
+            echo_row(
+                "Damping",
+                format!("{:.0} %", f.reverb_damp * 100.0),
+                ctl(app, 0.0..=1.0, f.reverb_damp, 0.05, move |v| edit(
+                    Edit::ReverbDamp(i, (v * 20.0).round() / 20.0)
+                ))
+            ),
+            echo_row(
+                "Mix",
+                format!("{:.0} %", f.reverb_mix * 100.0),
+                ctl(app, 0.0..=1.0, f.reverb_mix, 0.05, move |v| edit(
+                    Edit::ReverbMix(i, (v * 20.0).round() / 20.0)
+                ))
+            ),
+            hint("Adds a smooth stereo room tail."),
+        ]
+        .spacing(8),
+    );
+    let pan_label = if f.pan.abs() < 0.02 {
+        "C".to_string()
+    } else if f.pan < 0.0 {
+        format!("L {:.0}", -f.pan * 100.0)
+    } else {
+        format!("R {:.0}", f.pan * 100.0)
+    };
+    let pan_card = card(
+        "Pan",
+        column![
+            echo_row(
+                "Position",
+                pan_label,
+                ctl(app, -1.0..=1.0, f.pan, 0.05, move |v| edit(
+                    Edit::Pan(i, (v * 20.0).round() / 20.0)
+                ))
+            ),
+            hint("Stereo balance between left (L), center (C), and right (R)."),
+        ]
+        .spacing(8),
+    );
+    let body = scroll(
+        row![
+            cards(
+                1,
+                vec![denoise_card, low_cut_card, eq_card, comp_card, limiter_card]
+            ),
+            cards(
+                1,
+                vec![
+                    gate_card,
+                    echo_card,
+                    reverb_card,
+                    pan_card,
+                    card("Ducking", duck(app, i))
+                ]
+            ),
+        ]
+        .spacing(12)
+        .align_y(Vertical::Top),
+    );
+    let input_rec_label = if strip.recording {
+        format!(
+            "Stop track ({:.1} s)",
+            strip.rec_frames as f64 / 48_000.0
+        )
+    } else {
+        "Record track".to_string()
+    };
     frame(
         format!("{}: {}", tr("Effekte"), strip.label),
         1040.0,
-        false,
+        true,
         body.into(),
-        row![btn("Zurücksetzen", edit(Edit::ResetFx(i)), false),]
+        row![
+            btn(input_rec_label, Message::ToggleInputRecord(i), strip.recording),
+            btn("Reset", edit(Edit::ResetFx(i)), false),
+        ]
+        .spacing(8)
+        .into(),
+    )
+}
+
+/// Output bus processing: 6-band parametric EQ, brickwall limiter, sync delay,
+/// and integrated WAV/AIFF recorder controls.
+fn out_fx(app: &App, o: usize) -> Element<'_, Message> {
+    let (Some(f), Some(out)) = (app.out_fx.get(o), app.outs.get(o)) else {
+        return frame(
+            "Output Effects".into(),
+            1040.0,
+            false,
+            hint("Loading ..."),
+            no_footer(),
+        );
+    };
+    let fx_row = |name: &'static str, value: String, bar: Element<'static, Message>| {
+        row![
+            container(text(name).size(13).color(text_color())).width(150),
+            bar,
+            container(text(value).font(MONO).size(13).color(text_color()))
+                .width(76)
+                .align_right(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Vertical::Center)
+    };
+    let format_hz = |hz: f32| {
+        if hz >= 1000.0 {
+            format!("{:.1} kHz", hz / 1000.0)
+        } else {
+            format!("{:.0} Hz", hz)
+        }
+    };
+    let band_kind = |b: usize| match b {
+        0 => "Low-Shelf",
+        5 => "High-Shelf",
+        _ => "Peak",
+    };
+    let bands = row(f.eq.iter().enumerate().map(|(b, band)| {
+        let hz = band.freq_hz;
+        let gain = band.gain_db;
+        let q = band.q;
+        column![
+            text(format!("{gain:+.1}"))
+                .font(MONO)
+                .size(12)
+                .color(text_color()),
+            vertical_slider(-18.0..=18.0, gain, move |v| edit(Edit::OutEqGain(
+                o,
+                b,
+                (v * 2.0).round() / 2.0
+            )))
+            .step(0.5_f32)
+            .height(EQ_H),
+            text(format_hz(hz)).font(MONO).size(11).color(text_color()),
+            text(band_kind(b)).size(10).color(muted_color()),
+            ctl(app, 20.0..=20_000.0, hz, 10.0, move |v| edit(
+                Edit::OutEqFreq(o, b, v.round())
+            )),
+            text(format!("Q {q:.1}"))
+                .font(MONO)
+                .size(10)
+                .color(muted_color()),
+            ctl(app, 0.2..=10.0, q, 0.1, move |v| edit(Edit::OutEqQ(
+                o,
+                b,
+                (v * 10.0).round() / 10.0
+            ))),
+        ]
+        .spacing(4)
+        .align_x(iced::alignment::Horizontal::Center)
+        .width(Length::FillPortion(1))
+        .into()
+    }))
+    .spacing(10);
+    let eq_card = card(
+        "6-Band EQ",
+        column![
+            row![
+                check(f.eq_enabled)
+                    .label("Enable 6-band parametric EQ")
+                    .on_toggle(move |v| edit(Edit::OutEqEnabled(o, v))),
+                space().width(Length::Fill),
+                btn("Reset EQ", edit(Edit::OutEqReset(o)), false),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            bands,
+            hint("Band 1: low shelf, Bands 2-5: peaking with Q, Band 6: high shelf (+/-18 dB)."),
+        ]
+        .spacing(10),
+    );
+    let comp_label = if f.comp_amount <= 0.0 {
+        "OFF".to_string()
+    } else {
+        format!("{:.1}", f.comp_amount)
+    };
+    let limit_label = if !f.limiter {
+        "OFF".to_string()
+    } else {
+        format!("{:.1} dB", f.limiter_ceiling_db)
+    };
+    let comp_knob = column![
+        text("COMP").font(MONO).size(11).color(muted_color()),
+        iced::widget::Canvas::new(crate::widgets::Knob {
+            value: f.comp_amount,
+            min: 0.0,
+            max: 10.0,
+            step: 0.1,
+            active: f.comp_amount > 0.0,
+            compact: false,
+            on_reset: Some(edit(Edit::OutComp(o, 0.0))),
+            on_change: Box::new(move |v| edit(Edit::OutComp(o, (v * 10.0).round() / 10.0))),
+        })
+        .width(68)
+        .height(68),
+        text(comp_label).font(MONO).size(12).color(if f.comp_amount > 0.0 {
+            text_color()
+        } else {
+            muted_color()
+        }),
+        btn("Reset", edit(Edit::OutComp(o, 0.0)), false),
+    ]
+    .spacing(6)
+    .align_x(Horizontal::Center)
+    .width(Length::FillPortion(1));
+    let limit_knob = column![
+        text("LIMIT").font(MONO).size(11).color(muted_color()),
+        iced::widget::Canvas::new(crate::widgets::Knob {
+            value: f.limiter_ceiling_db,
+            min: -12.0,
+            max: 0.0,
+            step: 0.5,
+            active: f.limiter,
+            compact: false,
+            on_reset: Some(edit(Edit::OutLimiterReset(o))),
+            on_change: Box::new(move |v| edit(Edit::OutLimiterCeiling(
+                o,
+                (v * 2.0).round() / 2.0
+            ))),
+        })
+        .width(68)
+        .height(68),
+        text(limit_label).font(MONO).size(12).color(if f.limiter {
+            text_color()
+        } else {
+            muted_color()
+        }),
+        check(f.limiter)
+            .label("Active")
+            .on_toggle(move |v| edit(Edit::OutLimiter(o, v))),
+    ]
+    .spacing(6)
+    .align_x(Horizontal::Center)
+    .width(Length::FillPortion(1));
+    let divider = container(space().width(1).height(112)).style(|_| container::Style {
+        background: Some(Background::Color(border())),
+        ..container::Style::default()
+    });
+    let limiter_card = card(
+        "Dynamics",
+        column![
+            row![comp_knob, divider, limit_knob]
+                .spacing(12)
+                .align_y(Vertical::Top),
+            hint("Comp lifts quiet speech. Limit caps peaks."),
+        ]
+        .spacing(10),
+    );
+    let delay_card = card(
+        "Sync Delay",
+        column![
+            fx_row(
+                "Delay",
+                format!("{:.0} ms", f.delay_ms),
+                ctl(app, 0.0..=500.0, f.delay_ms, 5.0, move |v| edit(
+                    Edit::OutDelayMs(o, (v / 5.0).round() * 5.0)
+                ))
+            ),
+            hint("Aligns latency across speakers or wireless headsets."),
+        ]
+        .spacing(8),
+    );
+    let rec_status = if out.recording {
+        format!("Recording ({:.1} s)", out.rec_frames as f64 / 48_000.0)
+    } else {
+        format!("Ready ({})", app.record_format.label())
+    };
+    let multitrack_active = app.strips.iter().any(|s| s.recording);
+    let format_row = row(faderust_core::config::RecordFormat::ALL.into_iter().map(|fmt| {
+        let on = app.record_format == fmt;
+        let look = if on { Look::Primary } else { Look::Secondary };
+        let mut lbl = text(fmt.short_label()).size(11).color(look_text(look)).center();
+        if is_opencode() {
+            lbl = lbl.font(MONO);
+        }
+        button(lbl)
+            .width(Length::FillPortion(1))
+            .padding([6, 4])
+            .on_press(Message::RecordFormat(fmt))
+            .style(flat(look))
+            .into()
+    }))
+    .spacing(2);
+    let rec_card = card(
+        "Recording",
+        column![
+            row![
+                text(rec_status).size(13).color(if out.recording {
+                    danger()
+                } else {
+                    text_color()
+                }),
+                space().width(Length::Fill),
+                btn(
+                    if out.recording {
+                        "Stop"
+                    } else {
+                        "Record output"
+                    },
+                    Message::ToggleRecord(o),
+                    !out.recording,
+                ),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center),
+            format_row,
+            row![
+                text(if multitrack_active {
+                    "Multitrack recording active."
+                } else {
+                    "Multitrack: separate file per input."
+                })
+                .size(12)
+                .color(if multitrack_active {
+                    danger()
+                } else {
+                    muted_color()
+                }),
+                space().width(Length::Fill),
+                btn(
+                    if multitrack_active {
+                        "Stop multitrack"
+                    } else {
+                        "Start multitrack"
+                    },
+                    Message::ToggleMultitrack,
+                    multitrack_active,
+                ),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center),
+            hint("Records post-FX audio to WAV or AIFF."),
+        ]
+        .spacing(10),
+    );
+    let body = scroll(
+        column![
+            eq_card,
+            row![
+                cards(1, vec![limiter_card, delay_card]),
+                cards(1, vec![rec_card]),
+            ]
+            .spacing(12)
+            .align_y(Vertical::Top),
+        ]
+        .spacing(12),
+    );
+    frame(
+        format!("Output Effects: {}", out.label),
+        1040.0,
+        true,
+        body.into(),
+        row![btn("Reset", edit(Edit::OutFxReset(o)), false),]
             .spacing(8)
             .into(),
     )
@@ -625,7 +1060,7 @@ fn duck(app: &App, i: usize) -> Element<'static, Message> {
     };
     let mut body = column![
         row![
-            container(text("Auslöser").size(13).color(text_color())).width(150),
+            container(text("Trigger").size(13).color(text_color())).width(150),
             pick_list(choices, Some(current), move |c| edit(Edit::DuckTrigger(
                 i,
                 c.id.parse().ok()
@@ -700,7 +1135,18 @@ fn error_line(app: &App) -> Element<'static, Message> {
 }
 
 fn apps(app: &App) -> Element<'_, Message> {
-    let mut list = column![].spacing(8);
+    let tab_bar = segmented(vec![
+        ("Running Apps".to_string(), app.apps_tab == 0, edit(Edit::AppsTab(0))),
+        (
+            "Auto-Routing Rules".to_string(),
+            app.apps_tab == 1,
+            edit(Edit::AppsTab(1)),
+        ),
+    ]);
+    if app.apps_tab == 1 {
+        return auto_routing_tab(app, tab_bar);
+    }
+    let mut list = column![tab_bar].spacing(10);
     match &app.apps_data {
         None => list = list.push(hint("Lade …")),
         Some(data) if !data.supported => {
@@ -712,7 +1158,7 @@ fn apps(app: &App) -> Element<'_, Message> {
             if !data.devices.iter().any(|d| d.cable) {
                 list = list.push(
                     container(
-                        text("Noch kein Faderust Kabel. Mit „+ Eingang“ nimmt Faderust ein Programm direkt auf. Damit es dann nicht zusätzlich über die Boxen läuft, braucht es ein Gerät, das du nicht hörst: das Faderust Kabel (Einrichtung unter Geräte).")
+                        text("No Faderust Cable yet. With \"+ Input\" Faderust captures a program directly. To keep it from also playing through your speakers, it needs a silent device: the Faderust Cable (set it up under Devices).")
                             .size(13)
                             .color(text_color()),
                     )
@@ -891,37 +1337,290 @@ fn apps(app: &App) -> Element<'_, Message> {
     )
 }
 
+fn auto_routing_tab<'a>(app: &'a App, tab_bar: Element<'a, Message>) -> Element<'a, Message> {
+    let cfg = app.config();
+    let has_groups = cfg.inputs.iter().any(|i| i.device.starts_with("group:"));
+    let mut body = column![error_line(app), tab_bar].spacing(12);
+
+    if !has_groups {
+        body = body.push(card(
+            "Quick Setup",
+            column![
+                text("Create Voice, Music, and Game category strips with starter auto-routing rules (Discord, Teams, Spotify, Active Game).")
+                    .size(13)
+                    .color(text_color()),
+                btn(
+                    "Quick Setup (Voice / Music / Game)",
+                    edit(Edit::QuickSetupRouting),
+                    true,
+                ),
+            ]
+            .spacing(10),
+        ));
+    }
+
+    let mut rules_col = column![].spacing(6);
+    if cfg.routing_rules.is_empty() {
+        rules_col = rules_col.push(hint("No auto-routing rules yet."));
+    } else {
+        for (idx, rule) in cfg.routing_rules.iter().enumerate() {
+            let target_label = cfg
+                .inputs
+                .iter()
+                .find(|i| i.device.eq_ignore_ascii_case(&rule.target_group))
+                .map(|i| i.label.clone())
+                .unwrap_or_else(|| {
+                    rule.target_group
+                        .strip_prefix("group:")
+                        .unwrap_or(&rule.target_group)
+                        .to_string()
+                });
+            let badge = container(
+                text(rule.matcher.kind_label())
+                    .size(10)
+                    .font(MONO)
+                    .color(if rule.enabled { signal() } else { muted_color() }),
+            )
+            .padding([2, 6])
+            .style(move |_| container::Style {
+                border: Border {
+                    color: control_border(),
+                    width: 1.0,
+                    radius: if is_opencode() { 0.0 } else { 3.0 }.into(),
+                },
+                ..container::Style::default()
+            });
+            rules_col = rules_col.push(
+                row![
+                    switch(rule.enabled, move |v| edit(Edit::ToggleRule(idx, v))),
+                    badge,
+                    text(rule.matcher.display_value())
+                        .size(13)
+                        .font(MONO)
+                        .color(text_color())
+                        .width(Length::Fill),
+                    text("→").size(13).color(muted_color()),
+                    text(target_label)
+                        .size(13)
+                        .font(BOLD)
+                        .color(text_color()),
+                    btn("Remove", edit(Edit::RemoveRule(idx)), false),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+            );
+        }
+    }
+    body = body.push(card("Active Rules", rules_col));
+
+    let mut targets: Vec<(String, String)> = vec![
+        ("group:voice".into(), "Voice".into()),
+        ("group:music".into(), "Music".into()),
+        ("group:game".into(), "Game".into()),
+    ];
+    for i in &cfg.inputs {
+        if i.device.starts_with("group:")
+            && !targets.iter().any(|(d, _)| d.eq_ignore_ascii_case(&i.device))
+        {
+            targets.push((i.device.to_ascii_lowercase(), i.label.clone()));
+        }
+    }
+    let target_picker = row(targets.into_iter().map(|(dev, lbl)| {
+        let active = app.rule_target.eq_ignore_ascii_case(&dev);
+        btn(lbl, edit(Edit::RuleTarget(dev)), active)
+    }))
+    .spacing(6);
+
+    let kind_picker = segmented(vec![
+        ("Exe".to_string(), app.rule_kind == 0, edit(Edit::RuleKind(0))),
+        (
+            "Pattern".to_string(),
+            app.rule_kind == 1,
+            edit(Edit::RuleKind(1)),
+        ),
+        (
+            "Active Game".to_string(),
+            app.rule_kind == 2,
+            edit(Edit::RuleKind(2)),
+        ),
+    ]);
+
+    let mut add_col = column![kind_picker].spacing(8);
+    if app.rule_kind != 2 {
+        let placeholder = if app.rule_kind == 0 {
+            "discord.exe"
+        } else {
+            "*steamapps*"
+        };
+        add_col = add_col.push(
+            text_input(placeholder, &app.rule_value)
+                .on_input(|t| edit(Edit::RuleValue(t)))
+                .on_submit(edit(Edit::AddRule)),
+        );
+    }
+    add_col = add_col.push(
+        row![
+            text("Target strip:").size(12).color(muted_color()),
+            target_picker,
+            space().width(Length::Fill),
+            btn("Add Rule", edit(Edit::AddRule), true),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    );
+    body = body.push(card("Add Rule", add_col));
+
+    body = body.push(
+        check(cfg.auto_park_routed)
+            .label("Auto-park matched apps to quiet Faderust Cable (prevents double audio)")
+            .on_toggle(|v| edit(Edit::AutoParkRouted(v))),
+    );
+
+    frame(
+        "Auto-Routing".into(),
+        600.0,
+        false,
+        body.into(),
+        row![btn("Refresh", edit(Edit::Refresh), false)]
+            .spacing(8)
+            .into(),
+    )
+}
+
 fn presets(app: &App) -> Element<'_, Message> {
+    let cfg = app.config();
+    let active_name = app
+        .active_scene
+        .as_deref()
+        .or(cfg.active_scene.as_deref());
     let mut list = column![].spacing(8);
-    for p in &app.presets {
+    if cfg.presets.is_empty() {
+        list = list.push(hint("No scenes saved yet."));
+    }
+    for p in &cfg.presets {
+        let is_active = active_name == Some(p.name.as_str());
+        let mut meta = row![
+            text(p.name.clone())
+                .size(14)
+                .font(if is_active { BOLD } else { iced::Font::DEFAULT })
+                .color(text_color()),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center);
+        if is_active {
+            meta = meta.push(
+                text("ACTIVE")
+                    .size(10)
+                    .font(MONO)
+                    .color(signal()),
+            );
+        }
+        if p.include_fx {
+            meta = meta.push(
+                text("FX")
+                    .size(10)
+                    .font(MONO)
+                    .color(muted_color()),
+            );
+        }
+        for t in &p.auto_triggers {
+            meta = meta.push(
+                text(t.badge())
+                    .size(10)
+                    .font(MONO)
+                    .color(accent_light()),
+            );
+        }
         list = list.push(
             row![
-                container(text(p.clone()).size(14).color(text_color())).width(Length::Fill),
-                btn("Laden", edit(Edit::LoadPreset(p.clone())), true),
-                btn("Export", edit(Edit::ExportPreset(p.clone())), false),
-                btn("Löschen", edit(Edit::DeletePreset(p.clone())), false),
+                container(meta).width(Length::Fill),
+                btn("Load", edit(Edit::LoadPreset(p.name.clone())), is_active),
+                btn("Export", edit(Edit::ExportPreset(p.name.clone())), false),
+                btn("Delete", edit(Edit::DeletePreset(p.name.clone())), false),
             ]
             .spacing(8)
             .align_y(Vertical::Center),
         );
     }
-    let body = column![
-        error_line(app),
-        h3("Gespeicherte Presets"),
-        list,
-        btn("Preset importieren …", edit(Edit::ImportPreset), false),
-        h3("Aktuelle Einstellung speichern"),
+
+    let trigger_picker = segmented(vec![
+        (
+            "Manual".to_string(),
+            app.scene_trigger_kind == 0,
+            edit(Edit::SceneTriggerKind(0)),
+        ),
+        (
+            "Active Game".to_string(),
+            app.scene_trigger_kind == 1,
+            edit(Edit::SceneTriggerKind(1)),
+        ),
+        (
+            "App .exe".to_string(),
+            app.scene_trigger_kind == 2,
+            edit(Edit::SceneTriggerKind(2)),
+        ),
+    ]);
+
+    let mut save_col = column![
         row![
-            text_input("Name", &app.new_preset)
+            text_input("Scene name", &app.new_preset)
                 .on_input(|t| edit(Edit::NewPreset(t)))
                 .on_submit(edit(Edit::SavePreset)),
-            btn("Speichern", edit(Edit::SavePreset), true),
+            btn("Save Scene", edit(Edit::SavePreset), true),
         ]
         .spacing(8),
-        hint("Ein Preset merkt sich Fader, Stumm und Effekte aller Eingänge."),
+        check(app.scene_include_fx)
+            .label("Include Input & Output FX (EQ, Comp, Limiter, Denoise)")
+            .on_toggle(|v| edit(Edit::SceneIncludeFx(v))),
+        row![
+            text("Auto-switch trigger:").size(12).color(muted_color()),
+            trigger_picker,
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    ]
+    .spacing(8);
+
+    if app.scene_trigger_kind == 2 {
+        save_col = save_col.push(
+            text_input("obs64.exe", &app.scene_trigger_exe)
+                .on_input(|t| edit(Edit::SceneTriggerExe(t))),
+        );
+    }
+
+    let mut default_choices: Vec<(Option<String>, String)> = vec![(None, "None".into())];
+    for p in &cfg.presets {
+        default_choices.push((Some(p.name.clone()), p.name.clone()));
+    }
+    let default_row = row(default_choices.into_iter().map(|(val, lbl)| {
+        let active = cfg.default_scene == val;
+        btn(lbl, edit(Edit::DefaultScene(val)), active)
+    }))
+    .spacing(6);
+
+    let auto_col = column![
+        check(cfg.auto_switch_scenes)
+            .label("Auto-switch scenes when a matching trigger app or game starts")
+            .on_toggle(|v| edit(Edit::SceneAutoSwitch(v))),
+        row![
+            text("Fallback / default scene:").size(12).color(muted_color()),
+            default_row,
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    ]
+    .spacing(8);
+
+    let body = column![
+        error_line(app),
+        card("Saved Scenes", list),
+        btn("Import scene …", edit(Edit::ImportPreset), false),
+        card("Save Current State as Scene", save_col),
+        card("Auto-Switch", auto_col),
+        hint("Scenes save faders, mutes, output masters, and optionally all Input & Output FX."),
     ]
     .spacing(10);
-    frame("Presets".into(), 520.0, false, body.into(), no_footer())
+    frame("Scenes & Presets".into(), 600.0, false, body.into(), no_footer())
 }
 
 fn soundboard(app: &App) -> Element<'_, Message> {
@@ -1158,7 +1857,7 @@ fn appearance(app: &App) -> Element<'_, Message> {
             edit(Edit::Signal((*hex).into())),
         ))
     });
-    let lang_now = app.lang();
+    let _lang_now = app.lang();
     let accent_card = card(
         "Akzentfarbe",
         column![
@@ -1499,6 +2198,8 @@ fn appearance(app: &App) -> Element<'_, Message> {
         ("terminal", "Terminal-Grün"),
         ("neon", "Neon-Pult"),
         ("paper", "Papier"),
+        ("opencode", "OpenCode TUI"),
+        ("opencode-light", "OpenCode Cream"),
     ];
     // The basic three, unless all are asked for or another one is in use.
     let basic = designs[..3].iter().any(|(k, _)| *k == mode_now);
@@ -1660,14 +2361,6 @@ fn appearance(app: &App) -> Element<'_, Message> {
                         matches!(app.view, crate::View::Matrix),
                         Message::SetView(crate::View::Matrix),
                     ),
-                ]),
-            ),
-            line(),
-            setting_row(
-                "Sprache",
-                segmented(vec![
-                    ("Deutsch".into(), lang_now == "de", edit(Edit::Lang("de"))),
-                    ("English".into(), lang_now == "en", edit(Edit::Lang("en"))),
                 ]),
             ),
             line(),
@@ -2174,32 +2867,35 @@ fn settings(app: &App) -> Element<'_, Message> {
             .position(|x| !program(&x.device))
             .map(|p| p + i + 1);
         inputs = inputs.push(
-            row![
-                text_input("Name", &input.label)
-                    .on_input(move |t| edit(Edit::InLabel(i, t)))
-                    .width(140),
+            column![
+                row![
+                    text_input("Name", &input.label)
+                        .on_input(move |t| edit(Edit::InLabel(i, t)))
+                        .width(Length::Fill),
+                    arrow(
+                        "↑",
+                        (first_dev != Some(i)).then(|| edit(Edit::InMove(
+                            i,
+                            prev.map_or(0, |p| p as isize - i as isize)
+                        )))
+                    ),
+                    arrow(
+                        "↓",
+                        (last_dev != Some(i)).then(|| edit(Edit::InMove(
+                            i,
+                            next.map_or(0, |n| n as isize - i as isize)
+                        )))
+                    ),
+                    btn("✕", edit(Edit::InRemove(i)), false),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
                 pick_list(choices, Some(current), move |c| edit(Edit::InDevice(
                     i, c.id
                 )))
                 .width(Length::Fill),
-                arrow(
-                    "↑",
-                    (first_dev != Some(i)).then(|| edit(Edit::InMove(
-                        i,
-                        prev.map_or(0, |p| p as isize - i as isize)
-                    )))
-                ),
-                arrow(
-                    "↓",
-                    (last_dev != Some(i)).then(|| edit(Edit::InMove(
-                        i,
-                        next.map_or(0, |n| n as isize - i as isize)
-                    )))
-                ),
-                btn("✕", edit(Edit::InRemove(i)), false),
             ]
-            .spacing(8)
-            .align_y(Vertical::Center),
+            .spacing(6),
         );
     }
     let mut outputs = column![].spacing(8);
@@ -2210,36 +2906,49 @@ fn settings(app: &App) -> Element<'_, Message> {
             .iter()
             .find(|(s, _)| *s == output.release_secs)
             .copied()
-            .unwrap_or((output.release_secs, "Andere"));
+            .unwrap_or((output.release_secs, "Other"));
         outputs = outputs.push(
-            row![
-                text_input("Name", &output.label)
-                    .on_input(move |t| edit(Edit::OutLabel(o, t)))
-                    .width(120),
+            column![
+                row![
+                    text_input("Name", &output.label)
+                        .on_input(move |t| edit(Edit::OutLabel(o, t)))
+                        .width(Length::Fill),
+                    arrow("←", (o > 0).then(|| edit(Edit::OutMove(o, -1)))),
+                    arrow("→", (o + 1 < n_out).then(|| edit(Edit::OutMove(o, 1)))),
+                    btn("✕", edit(Edit::OutRemove(o)), false),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
                 pick_list(choices, Some(current), move |c| edit(Edit::OutDevice(
                     o, c.id
                 )))
                 .width(Length::Fill),
-                text_input("ms", &output.buffer_ms.to_string())
-                    .on_input(move |t| edit(Edit::OutBuffer(o, t)))
-                    .width(54),
-                pick_list(
-                    RELEASE.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
-                    Some(release.1),
-                    move |n| edit(Edit::OutRelease(
-                        o,
-                        RELEASE
-                            .iter()
-                            .find(|(_, x)| *x == n)
-                            .map_or(30, |(s, _)| *s)
-                    ))
-                ),
-                arrow("←", (o > 0).then(|| edit(Edit::OutMove(o, -1)))),
-                arrow("→", (o + 1 < n_out).then(|| edit(Edit::OutMove(o, 1)))),
-                btn("✕", edit(Edit::OutRemove(o)), false),
+                row![
+                    text("Buffer (ms)").size(12).color(muted_color()),
+                    text_input("ms", &output.buffer_ms.to_string())
+                        .on_input(move |t| edit(Edit::OutBuffer(o, t)))
+                        .width(64),
+                    space().width(8),
+                    pick_list(
+                        RELEASE.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+                        Some(release.1),
+                        move |n| edit(Edit::OutRelease(
+                            o,
+                            RELEASE
+                                .iter()
+                                .find(|(_, x)| *x == n)
+                                .map_or(30, |(s, _)| *s)
+                        ))
+                    )
+                    .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+                check(output.exclusive)
+                    .label("Exclusive (WASAPI)")
+                    .on_toggle(move |v| edit(Edit::OutExclusive(o, v))),
             ]
-            .spacing(8)
-            .align_y(Vertical::Center),
+            .spacing(6),
         );
     }
     let cable_section: Element<'_, Message> = match &app.usb {
@@ -2319,6 +3028,16 @@ fn settings(app: &App) -> Element<'_, Message> {
             col.into()
         }
     };
+    let audio_quality_card = card(
+        "Audio Quality",
+        column![
+            check(draft.hq_drift)
+                .label("HQ Drift Resampling (256-tap Sinc)")
+                .on_toggle(|v| edit(Edit::HqDrift(v))),
+            hint("Uses full Sinc resampling even when input and output sample rates match, eliminating the ~-1.4 dB roll-off at 18 kHz under clock drift (uses slightly more CPU)."),
+        ]
+        .spacing(8),
+    );
     let debug_card = {
         let mut c = column![
             check(app.prefs.debug)
@@ -2413,6 +3132,12 @@ fn settings(app: &App) -> Element<'_, Message> {
                 app.prefs.soundboard,
                 |v| edit(Edit::Soundboard(v)),
             ),
+            opt(
+                "Keep meters live when unfocused (5 FPS)",
+                "Update meters slowly when unfocused on a second monitor. Off = 0% GPU when unfocused.",
+                app.prefs.unfocused_live_meters,
+                |v| edit(Edit::UnfocusedLiveMeters(v)),
+            ),
         ]),
     );
     let hide = HIDE_AFTER
@@ -2473,7 +3198,7 @@ fn settings(app: &App) -> Element<'_, Message> {
                 }),
             )
         })
-        .width(170);
+        .width(if app.dialog_w < 820.0 { 136 } else { 164 });
     let content: Element<'_, Message> = match tab {
         1 => row![
             cards(
@@ -2496,7 +3221,7 @@ fn settings(app: &App) -> Element<'_, Message> {
         .into(),
         2 => row![
             cards(1, vec![start_card, hide_card, help_card]),
-            cards(1, vec![test_card, debug_card]),
+            cards(1, vec![audio_quality_card, test_card, debug_card]),
         ]
         .spacing(12)
         .align_y(Vertical::Top)

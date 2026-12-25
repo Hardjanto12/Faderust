@@ -7,7 +7,7 @@ use ::cpal::{
 
 use super::{
     AudioBackend, BackendError, DeviceInfo, ErrorCallback, InputCallback, OutputCallback,
-    StreamFormat,
+    OutputMode, StreamFormat,
 };
 
 /// Frames converted per step between device samples and `f32`.
@@ -18,15 +18,23 @@ const CONVERT_FRAMES: usize = 1024;
 /// program plays audio (Windows only).
 pub const PROGRAM_PREFIX: &str = "app:";
 
-/// A device stream, or on Windows a program recording.
+/// Ids of multi-app routing groups: `group:` and the group slug, e.g.
+/// `group:voice`, `group:music`, `group:game` (Windows only).
+pub const GROUP_PREFIX: &str = "group:";
+
+/// A device stream, or on Windows a program recording, group capture, or exclusive output.
 pub enum CpalStream {
     Device(Stream),
+    #[cfg(windows)]
+    Exclusive(crate::backend::wasapi_exclusive::ExclusiveOutputStream),
     /// The soundboard input, see [`crate::soundboard`].
     Sound(crate::soundboard::SoundStream),
     /// Audio from another computer, see [`crate::net`].
     Net(crate::net::NetStream),
     #[cfg(windows)]
     Program(crate::apps::capture::ProgramCapture),
+    #[cfg(windows)]
+    Group(crate::apps::group::GroupCapture),
 }
 
 #[cfg(windows)]
@@ -145,7 +153,7 @@ impl AudioBackend for CpalBackend {
             });
         }
         #[cfg(windows)]
-        if id.starts_with(PROGRAM_PREFIX) {
+        if id.starts_with(PROGRAM_PREFIX) || id.starts_with(GROUP_PREFIX) {
             return Ok(StreamFormat {
                 sample_rate: crate::apps::capture::SAMPLE_RATE,
                 channels: crate::apps::capture::CHANNELS,
@@ -158,7 +166,12 @@ impl AudioBackend for CpalBackend {
         })
     }
 
-    fn output_format(&self, id: &str) -> Result<StreamFormat, BackendError> {
+    fn output_format(&self, id: &str, mode: OutputMode) -> Result<StreamFormat, BackendError> {
+        #[cfg(windows)]
+        if mode == OutputMode::Exclusive {
+            return crate::backend::wasapi_exclusive::device_format(id);
+        }
+        let _ = mode;
         let c = self.device(id)?.default_output_config().map_err(err)?;
         Ok(StreamFormat {
             sample_rate: c.sample_rate(),
@@ -189,6 +202,12 @@ impl AudioBackend for CpalBackend {
                 .map(CpalStream::Program)
                 .map_err(|e| BackendError(e.0));
         }
+        #[cfg(windows)]
+        if id.starts_with(GROUP_PREFIX) {
+            return crate::apps::group::GroupCapture::open(id, data, error)
+                .map(CpalStream::Group)
+                .map_err(|e| BackendError(e.0));
+        }
         let device = self.device(id)?;
         let sample_format = device.default_input_config().map_err(err)?.sample_format();
         let stream = match sample_format {
@@ -206,9 +225,18 @@ impl AudioBackend for CpalBackend {
         &self,
         id: &str,
         format: StreamFormat,
+        mode: OutputMode,
         data: OutputCallback,
         error: ErrorCallback,
     ) -> Result<CpalStream, BackendError> {
+        #[cfg(windows)]
+        if mode == OutputMode::Exclusive {
+            return crate::backend::wasapi_exclusive::ExclusiveOutputStream::open(
+                id, format, data, error,
+            )
+            .map(CpalStream::Exclusive);
+        }
+        let _ = mode;
         let device = self.device(id)?;
         let sample_format = device.default_output_config().map_err(err)?.sample_format();
         let stream = match sample_format {

@@ -68,10 +68,28 @@ pub enum Command {
     /// Mute of a whole input.
     SetInputMuted(usize, bool),
     SetFx(usize, Fx),
+    /// Per-output processing: 6-band EQ, limiter, sync delay.
+    SetOutputFx(usize, crate::config::OutputFx),
+    /// Starts recording an output bus to the given path.
+    StartRecording(usize, PathBuf, crate::config::RecordFormat),
+    /// Stops recording an output bus.
+    StopRecording(usize),
+    /// Starts recording a single input (post-FX) to the given path.
+    StartInputRecording(usize, PathBuf, crate::config::RecordFormat),
+    /// Stops recording a single input.
+    StopInputRecording(usize),
+    /// Starts multitrack recording of all connected inputs into `dir`.
+    StartMultitrackRecording(PathBuf, crate::config::RecordFormat),
+    /// Stops all active per-input recordings.
+    StopMultitrackRecording,
+    /// Saves the preferred recording format in config.
+    SetRecordFormat(crate::config::RecordFormat),
     /// Ducking of an input.
     SetDuck(usize, crate::config::Duck),
     /// The gains in the config changed as a whole (preset loaded).
     ApplyGains,
+    /// Full scene loaded: gains, mutes, masters, and optional input/output FX.
+    ApplyScene,
     Reconfigure,
     /// Releases an output by hand, or opens it again if it was released.
     ToggleRelease(usize),
@@ -95,6 +113,8 @@ pub struct UiState {
     pub outputs: Vec<UiDevice>,
     pub gains: Vec<Vec<crate::config::Gain>>,
     pub lanes: Vec<Vec<UiLane>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_scene: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -110,6 +130,12 @@ pub struct UiDevice {
     /// Outputs only: closed while nothing plays for them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub released: bool,
+    /// Outputs only: configured to request WASAPI Exclusive Mode.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive: bool,
+    /// Outputs only: currently running in WASAPI Exclusive Mode.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive_active: bool,
     /// Inputs only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fx: Option<Fx>,
@@ -119,9 +145,25 @@ pub struct UiDevice {
     /// Outputs only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub master: Option<crate::config::Gain>,
+    /// Outputs only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out_fx: Option<crate::config::OutputFx>,
+    /// Outputs only: true while WAV recording is active on this bus.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recording: bool,
+    /// Outputs only: frames written in the current recording.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub rec_frames: u64,
     /// Inputs only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
+    /// Group inputs only: display names of apps currently routed into this strip.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub routed_apps: Vec<String>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -193,8 +235,10 @@ fn build(config: &Config, skip: Option<&str>) -> Option<Engine<CpalBackend>> {
                 buffer_ms: o.buffer_ms,
                 release_after: (o.release_secs > 0)
                     .then(|| Duration::from_secs(o.release_secs.into())),
+                exclusive: o.exclusive,
             })
             .collect(),
+        hq_drift: config.hq_drift,
     };
     // Needs at least one input and one output; the UI then offers setup.
     let engine = Engine::new(CpalBackend::new(), engine_config).ok()?;
@@ -203,7 +247,202 @@ fn build(config: &Config, skip: Option<&str>) -> Option<Engine<CpalBackend>> {
         engine.input_fx(i).set(input.fx.into());
         engine.input_duck(i).set(input.duck.into());
     }
+    for (o, out) in config.outputs.iter().enumerate() {
+        engine.output_fx(o).set(out.fx.into());
+    }
     Some(engine)
+}
+
+fn apply_scene(engine: &Engine<CpalBackend>, config: &Config) {
+    apply_gains(engine, config);
+    for (i, input) in config.inputs.iter().enumerate() {
+        if i < engine.inputs().len() {
+            engine.input_fx(i).set(input.fx.into());
+        }
+    }
+    for (o, out) in config.outputs.iter().enumerate() {
+        if o < engine.outputs().len() {
+            engine.output_fx(o).set(out.fx.into());
+        }
+    }
+}
+
+/// Runtime state for per-app auto-routing rules and scene auto-switching.
+#[derive(Default)]
+struct RouterRuntime {
+    routed_names: std::collections::HashMap<String, Vec<String>>,
+    #[cfg(windows)]
+    parked_pids: std::collections::HashSet<u32>,
+    #[cfg(windows)]
+    pending_scene: Option<(String, Instant)>,
+}
+
+impl RouterRuntime {
+    #[cfg(not(windows))]
+    fn tick(
+        &mut self,
+        _config: &Arc<Mutex<Config>>,
+        _path: &PathBuf,
+        _engine: Option<&Engine<CpalBackend>>,
+        _host: &Arc<dyn Host>,
+    ) {
+    }
+
+    #[cfg(windows)]
+    fn tick(
+        &mut self,
+        config: &Arc<Mutex<Config>>,
+        path: &PathBuf,
+        engine: Option<&Engine<CpalBackend>>,
+        host: &Arc<dyn Host>,
+    ) {
+        use faderust_engine::apps::{active_game, capture, group, wasapi::WasapiRouter, AppRouter};
+
+        let (rules, auto_park, auto_switch, default_scene, active_scene, explicit_apps, group_ids, input_devs, output_devs, presets) = {
+            let c = config.lock().unwrap_or_else(|e| e.into_inner());
+            if c.routing_rules.is_empty() && !c.auto_switch_scenes {
+                if !self.routed_names.is_empty() {
+                    for g in self.routed_names.keys() {
+                        group::update_targets(g, Vec::new());
+                    }
+                    self.routed_names.clear();
+                }
+                return;
+            }
+            let explicit_apps: Vec<String> = c
+                .inputs
+                .iter()
+                .filter_map(|i| i.device.strip_prefix("app:").map(str::to_string))
+                .collect();
+            let group_ids: Vec<String> = c
+                .inputs
+                .iter()
+                .filter(|i| i.device.starts_with("group:"))
+                .map(|i| i.device.to_ascii_lowercase())
+                .collect();
+            let input_devs: Vec<String> = c.inputs.iter().map(|i| i.device.to_lowercase()).collect();
+            let output_devs: Vec<String> = c.outputs.iter().map(|o| o.device.to_lowercase()).collect();
+            (
+                c.routing_rules.clone(),
+                c.auto_park_routed,
+                c.auto_switch_scenes,
+                c.default_scene.clone(),
+                c.active_scene.clone(),
+                explicit_apps,
+                group_ids,
+                input_devs,
+                output_devs,
+                c.presets.clone(),
+            )
+        };
+
+        let apps = capture::programs().unwrap_or_default();
+        let active_game_exe = active_game::detect(&apps);
+
+        // 1. Evaluate per-app auto-routing rules and push targets to GroupCapture.
+        let plan = crate::router::evaluate_rules(
+            &rules,
+            &apps,
+            active_game_exe.as_deref(),
+            &explicit_apps,
+        );
+
+        let mut next_names = std::collections::HashMap::new();
+        for g in &group_ids {
+            let matched = plan.groups.get(g);
+            let target_apps: Vec<(String, Vec<u32>)> = matched
+                .map(|list| list.iter().map(|m| (m.exe.clone(), m.pids.clone())).collect())
+                .unwrap_or_default();
+            group::update_targets_from_apps(g, &target_apps);
+            let names: Vec<String> = matched
+                .map(|list| list.iter().map(|m| m.name.clone()).collect())
+                .unwrap_or_default();
+            next_names.insert(g.clone(), names);
+        }
+        self.routed_names = next_names;
+
+        // 2. Auto-park newly matched PIDs onto a quiet Faderust Cable (once per PID).
+        if auto_park && !plan.park_pids.is_empty() {
+            let alive_pids: std::collections::HashSet<u32> =
+                apps.iter().flat_map(|a| a.pids.iter().copied()).collect();
+            self.parked_pids.retain(|p| alive_pids.contains(p));
+
+            let new_pids: Vec<u32> = plan
+                .park_pids
+                .iter()
+                .copied()
+                .filter(|p| !self.parked_pids.contains(p))
+                .collect();
+            if !new_pids.is_empty() {
+                let router = WasapiRouter::new();
+                if let Ok(render) = router.render_devices() {
+                    let quiet_cable = render.into_iter().find(|d| {
+                        if !d.is_virtual_cable() {
+                            return false;
+                        }
+                        let lower = d.name.to_lowercase();
+                        let tag = faderust_engine::apps::own_cable(&d.name);
+                        let in_used = tag.as_deref().is_some_and(|t| {
+                            input_devs.iter().any(|dev| dev.contains(t))
+                        });
+                        let out_used = output_devs.iter().any(|dev| lower.contains(dev) || dev.contains(&lower));
+                        !in_used && !out_used
+                    });
+                    if let Some(cable) = quiet_cable {
+                        if router.set_output(&new_pids, Some(&cable.id)).is_ok() {
+                            self.parked_pids.extend(new_pids);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Auto-switch scenes with a 2 s debounce.
+        if auto_switch {
+            let desired = crate::router::evaluate_scene_trigger(
+                &presets,
+                &apps,
+                active_game_exe.as_deref(),
+                default_scene.as_deref(),
+            );
+            match desired {
+                Some(name) if active_scene.as_deref() != Some(name.as_str()) => {
+                    let ready = match &self.pending_scene {
+                        Some((p, since)) if *p == name => since.elapsed() >= Duration::from_secs(2),
+                        _ => {
+                            self.pending_scene = Some((name.clone(), Instant::now()));
+                            false
+                        }
+                    };
+                    if ready {
+                        self.pending_scene = None;
+                        let saved = {
+                            let mut c = config.lock().unwrap_or_else(|e| e.into_inner());
+                            if c.load_preset(&name) {
+                                if let Some(e) = engine {
+                                    apply_scene(e, &c);
+                                }
+                                Some(c.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(c) = saved {
+                            let _ = c.save(path);
+                            host.notice(Notice {
+                                level: "info",
+                                text: format!("Scene → {name}"),
+                            });
+                            host.osd("Scene", &name, None);
+                        }
+                    }
+                }
+                _ => {
+                    self.pending_scene = None;
+                }
+            }
+        }
+    }
 }
 
 fn apply_gains(engine: &Engine<CpalBackend>, config: &Config) {
@@ -226,6 +465,8 @@ fn apply_gains(engine: &Engine<CpalBackend>, config: &Config) {
 const DEVICE_IN_USE: &str = "-2004287478";
 /// WASAPI's "device invalidated" (AUDCLNT_E_DEVICE_INVALIDATED).
 const DEVICE_INVALIDATED: &str = "-2004287484";
+/// WASAPI's "exclusive mode not allowed" (AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED).
+const EXCLUSIVE_NOT_ALLOWED: &str = "-2004287474";
 
 /// The cause of a failed connection in words a user can act on. `cable`:
 /// the device is a virtual cable, where the Bluetooth hint does not apply.
@@ -257,6 +498,11 @@ fn explain(error: &str, cable: bool) -> String {
         tr(
             "Das Gerät wurde gerade umgestellt oder entfernt. Faderust versucht es weiter.",
             "The device was just changed or removed. Faderust keeps trying.",
+        )
+    } else if error.contains(EXCLUSIVE_NOT_ALLOWED) {
+        tr(
+            "Exklusivmodus ist für dieses Gerät in Windows deaktiviert. Aktiviere in den Windows-Soundeinstellungen unter Eigenschaften → Erweitert „Anwendungen haben alleinige Kontrolle über das Gerät“.",
+            "Exclusive mode is disabled for this device in Windows. Enable “Allow applications to take exclusive control of this device” in Windows Sound settings → Properties → Advanced.",
         )
     } else {
         format!(
@@ -329,6 +575,22 @@ impl Notices {
                 self.released.insert(*slot);
                 None
             }
+            EngineEvent::ExclusiveFallback { slot, error } => {
+                let pattern = config.outputs.get(*slot).map(|e| &e.device);
+                let cable = pattern.is_some_and(|d| faderust_engine::apps::is_virtual_cable(d));
+                Some(Notice {
+                    level: "warn",
+                    text: format!(
+                        "{} {}",
+                        tr(
+                            "„{}“: Exklusivmodus nicht möglich, nutze vorübergehend Shared Mode.",
+                            "“{}”: Exclusive mode unavailable, temporarily falling back to Shared Mode."
+                        )
+                        .replace("{}", &label(&Direction::Output, *slot)),
+                        explain(error, cable)
+                    ),
+                })
+            }
             EngineEvent::ConnectFailed { dir, slot, error } => {
                 let previous = self.failing.insert(key(dir, *slot), error.clone());
                 let pattern = match dir {
@@ -372,11 +634,18 @@ fn run(
     let mut last_maintain: Option<Instant> = None;
     let mut last_emit = Instant::now();
     let mut last_round = SystemTime::now();
+    #[cfg(windows)]
+    let mut last_resume_epoch = faderust_engine::apps::power::resume_epoch();
+    #[cfg(windows)]
+    let hotplug = faderust_engine::backend::hotplug::global();
+    #[cfg(windows)]
+    faderust_engine::apps::power::watch_power();
     let mut level_delay = LevelDelay::default();
     let mut last_visible_check = Instant::now();
     let mut visible = true;
     let mut dirty_since: Option<Instant> = None;
     let mut notices = Notices::default();
+    let mut router_rt = RouterRuntime::default();
     // The first connections after a (re)build are expected, not news.
     let mut quiet = true;
     // What commands did to the engine, reported with the next round of events.
@@ -419,6 +688,11 @@ fn run(
                                 apply_gains(e, &config.lock().unwrap_or_else(|e| e.into_inner()));
                             }
                         }
+                        Command::ApplyScene => {
+                            if let Some(e) = &engine {
+                                apply_scene(e, &config.lock().unwrap_or_else(|e| e.into_inner()));
+                            }
+                        }
                         Command::SetFx(i, fx) => {
                             let mut c = config.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(input) = c.inputs.get_mut(i) {
@@ -428,6 +702,233 @@ fn run(
                                     e.input_fx(i).set(settings);
                                 }
                                 dirty_since.get_or_insert_with(Instant::now);
+                            }
+                        }
+                        Command::SetOutputFx(o, fx) => {
+                            let mut c = config.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(out) = c.outputs.get_mut(o) {
+                                let settings =
+                                    faderust_engine::OutputFxSettings::from(fx).sanitized();
+                                out.fx = settings.into();
+                                if let Some(e) = &engine {
+                                    e.output_fx(o).set(settings);
+                                }
+                                dirty_since.get_or_insert_with(Instant::now);
+                            }
+                        }
+                        Command::SetRecordFormat(fmt) => {
+                            let mut c = config.lock().unwrap_or_else(|e| e.into_inner());
+                            c.record_format = fmt;
+                            dirty_since.get_or_insert_with(Instant::now);
+                        }
+                        Command::StartRecording(o, path, fmt) => {
+                            let Some(e) = &engine else {
+                                host.notice(Notice {
+                                    level: "error",
+                                    text: "Audio engine is not running.".into(),
+                                });
+                                continue;
+                            };
+                            if o >= e.outputs().len() {
+                                continue;
+                            }
+                            let rate = e.outputs()[o]
+                                .device
+                                .as_ref()
+                                .map_or(48_000, |(_, f)| f.sample_rate);
+                            match e
+                                .output_recorder(o)
+                                .start_with_format(path.clone(), rate, fmt.into())
+                            {
+                                Ok(()) => host.notice(Notice {
+                                    level: "info",
+                                    text: format!(
+                                        "Recording started ({}): {}",
+                                        fmt.label(),
+                                        path.display()
+                                    ),
+                                }),
+                                Err(err) => host.notice(Notice {
+                                    level: "error",
+                                    text: format!("Recording failed: {err}"),
+                                }),
+                            }
+                        }
+                        Command::StopRecording(o) => {
+                            if let Some(e) = &engine {
+                                if o < e.outputs().len() {
+                                    match e.output_recorder(o).stop() {
+                                        Ok(stats) => {
+                                            let secs = stats.frames_written as f64
+                                                / stats.sample_rate.max(1) as f64;
+                                            let text = if stats.frames_dropped > 0 {
+                                                format!(
+                                                    "Recording saved ({secs:.1} s, {} frames dropped).",
+                                                    stats.frames_dropped
+                                                )
+                                            } else {
+                                                format!("Recording saved ({secs:.1} s).")
+                                            };
+                                            host.notice(Notice {
+                                                level: "info",
+                                                text,
+                                            });
+                                        }
+                                        Err(err) => host.notice(Notice {
+                                            level: "error",
+                                            text: format!("Could not stop recording: {err}"),
+                                        }),
+                                    }
+                                }
+                            }
+                        }
+                        Command::StartInputRecording(i, path, fmt) => {
+                            let Some(e) = &engine else {
+                                host.notice(Notice {
+                                    level: "error",
+                                    text: "Audio engine is not running.".into(),
+                                });
+                                continue;
+                            };
+                            if i >= e.inputs().len() {
+                                continue;
+                            }
+                            let rate = e.inputs()[i]
+                                .device
+                                .as_ref()
+                                .map_or(48_000, |(_, f)| f.sample_rate);
+                            match e
+                                .input_recorder(i)
+                                .start_with_format(path.clone(), rate, fmt.into())
+                            {
+                                Ok(()) => host.notice(Notice {
+                                    level: "info",
+                                    text: format!(
+                                        "Track recording started ({}): {}",
+                                        fmt.label(),
+                                        path.display()
+                                    ),
+                                }),
+                                Err(err) => host.notice(Notice {
+                                    level: "error",
+                                    text: format!("Track recording failed: {err}"),
+                                }),
+                            }
+                        }
+                        Command::StopInputRecording(i) => {
+                            if let Some(e) = &engine {
+                                if i < e.inputs().len() {
+                                    match e.input_recorder(i).stop() {
+                                        Ok(stats) => {
+                                            let secs = stats.frames_written as f64
+                                                / stats.sample_rate.max(1) as f64;
+                                            host.notice(Notice {
+                                                level: "info",
+                                                text: format!(
+                                                    "Track saved ({secs:.1} s, {}).",
+                                                    crate::config::RecordFormat::from(stats.format).label()
+                                                ),
+                                            });
+                                        }
+                                        Err(err) => host.notice(Notice {
+                                            level: "error",
+                                            text: format!("Could not stop track recording: {err}"),
+                                        }),
+                                    }
+                                }
+                            }
+                        }
+                        Command::StartMultitrackRecording(dir, fmt) => {
+                            let Some(e) = &engine else {
+                                host.notice(Notice {
+                                    level: "error",
+                                    text: "Audio engine is not running.".into(),
+                                });
+                                continue;
+                            };
+                            let stamp = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            let session_dir = dir.join(format!("faderust-multitrack-{stamp}"));
+                            if let Err(err) = std::fs::create_dir_all(&session_dir) {
+                                host.notice(Notice {
+                                    level: "error",
+                                    text: format!("Could not create folder: {err}"),
+                                });
+                                continue;
+                            }
+                            let labels: Vec<String> = config
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .inputs
+                                .iter()
+                                .map(|inp| inp.label.clone())
+                                .collect();
+                            let mut started = 0usize;
+                            for (i, label) in labels.iter().enumerate() {
+                                if i >= e.inputs().len() || e.input_recorder(i).is_recording() {
+                                    continue;
+                                }
+                                let Some((_, format_info)) = e.inputs()[i].device.as_ref() else {
+                                    continue;
+                                };
+                                let safe: String = label
+                                    .chars()
+                                    .map(|c| {
+                                        if c.is_alphanumeric() || c == '-' || c == '_' {
+                                            c
+                                        } else {
+                                            '_'
+                                        }
+                                    })
+                                    .collect();
+                                let file = session_dir.join(format!(
+                                    "{:02}-{}.{}",
+                                    i + 1,
+                                    safe,
+                                    fmt.extension()
+                                ));
+                                if e.input_recorder(i)
+                                    .start_with_format(file, format_info.sample_rate, fmt.into())
+                                    .is_ok()
+                                {
+                                    started += 1;
+                                }
+                            }
+                            host.notice(Notice {
+                                level: if started > 0 { "info" } else { "warn" },
+                                text: if started > 0 {
+                                    format!(
+                                        "Multitrack started ({started} tracks, {}) -> {}",
+                                        fmt.label(),
+                                        session_dir.display()
+                                    )
+                                } else {
+                                    "No connected inputs for multitrack recording.".into()
+                                },
+                            });
+                        }
+                        Command::StopMultitrackRecording => {
+                            if let Some(e) = &engine {
+                                let mut stopped = 0usize;
+                                let mut dropped = 0u64;
+                                for i in 0..e.inputs().len() {
+                                    if e.input_recorder(i).is_recording() {
+                                        if let Ok(stats) = e.input_recorder(i).stop() {
+                                            stopped += 1;
+                                            dropped += stats.frames_dropped;
+                                        }
+                                    }
+                                }
+                                let msg = if dropped > 0 {
+                                    format!("Multitrack stopped ({stopped} tracks, {dropped} frames dropped).")
+                                } else {
+                                    format!("Multitrack stopped ({stopped} tracks saved).")
+                                };
+                                host.notice(Notice {
+                                    level: "info",
+                                    text: msg,
+                                });
                             }
                         }
                         Command::SetDuck(i, duck) => {
@@ -565,7 +1066,17 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        let slept = last_round.elapsed().is_ok_and(|gap| gap >= RESUME_GAP);
+        let wall_slept = last_round.elapsed().is_ok_and(|gap| gap >= RESUME_GAP);
+        #[cfg(windows)]
+        let event_slept = {
+            let epoch = faderust_engine::apps::power::resume_epoch();
+            let woke = epoch != last_resume_epoch;
+            last_resume_epoch = epoch;
+            woke
+        };
+        #[cfg(not(windows))]
+        let event_slept = false;
+        let slept = wall_slept || event_slept;
         last_round = SystemTime::now();
         if slept && engine.is_some() {
             log::write("resumed from sleep, rebuilding the engine");
@@ -591,7 +1102,13 @@ fn run(
             if !events.is_empty() && log::debug() {
                 log::write(&format!("wake took {} ms", woke_at.elapsed().as_millis()));
             }
-            let maintained = last_maintain.is_none_or(|t| t.elapsed() >= MAINTAIN_EVERY);
+            #[cfg(windows)]
+            let device_changed =
+                hotplug.is_some_and(|w| w.take_changed_after(Duration::from_millis(250)));
+            #[cfg(not(windows))]
+            let device_changed = false;
+            let maintained =
+                device_changed || last_maintain.is_none_or(|t| t.elapsed() >= MAINTAIN_EVERY);
             if maintained {
                 watch.enter(MAINTAINING);
                 let started = Instant::now();
@@ -629,6 +1146,7 @@ fn run(
             }
             if maintained {
                 quiet = false;
+                router_rt.tick(&config, &path, engine.as_ref(), &host);
             }
         }
 
@@ -657,6 +1175,7 @@ fn run(
             let mut state = snapshot(
                 &config.lock().unwrap_or_else(|e| e.into_inner()),
                 engine.as_ref(),
+                &router_rt.routed_names,
             );
             level_delay.apply(&mut state);
             *last_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
@@ -1190,43 +1709,77 @@ fn device(
         level_db,
         buffer_ms,
         released: false,
+        exclusive: false,
+        exclusive_active: false,
         fx: None,
         duck: None,
         master: None,
+        out_fx: None,
+        recording: false,
+        rec_frames: 0,
         muted: None,
+        routed_apps: Vec::new(),
     }
 }
 
-fn snapshot(config: &Config, engine: Option<&Engine<CpalBackend>>) -> UiState {
+fn snapshot(
+    config: &Config,
+    engine: Option<&Engine<CpalBackend>>,
+    routed_names: &std::collections::HashMap<String, Vec<String>>,
+) -> UiState {
     let inputs = config
         .inputs
         .iter()
         .enumerate()
-        .map(|(i, c)| UiDevice {
-            fx: Some(c.fx),
-            duck: Some(c.duck),
-            muted: Some(c.muted),
-            ..device(
-                &c.label,
-                &c.device,
-                engine.and_then(|e| e.inputs().get(i)),
-                None,
-            )
+        .map(|(i, c)| {
+            let rec = engine
+                .filter(|e| i < e.inputs().len())
+                .map(|e| e.input_recorder(i));
+            let routed_apps = routed_names
+                .get(&c.device.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default();
+            UiDevice {
+                fx: Some(c.fx),
+                duck: Some(c.duck),
+                muted: Some(c.muted),
+                recording: rec.is_some_and(|r| r.is_recording()),
+                rec_frames: rec.map_or(0, |r| r.frames_written()),
+                routed_apps,
+                ..device(
+                    &c.label,
+                    &c.device,
+                    engine.and_then(|e| e.inputs().get(i)),
+                    None,
+                )
+            }
         })
         .collect();
     let outputs = config
         .outputs
         .iter()
         .enumerate()
-        .map(|(o, c)| UiDevice {
-            released: engine.is_some_and(|e| e.is_released(o)),
-            master: Some(c.master),
-            ..device(
-                &c.label,
-                &c.device,
-                engine.and_then(|e| e.outputs().get(o)),
-                Some(c.buffer_ms),
-            )
+        .map(|(o, c)| {
+            let rec = engine
+                .filter(|e| o < e.outputs().len())
+                .map(|e| e.output_recorder(o));
+            UiDevice {
+                released: engine.is_some_and(|e| e.is_released(o)),
+                exclusive: c.exclusive,
+                exclusive_active: engine
+                    .and_then(|e| e.outputs().get(o))
+                    .is_some_and(|s| s.exclusive_active),
+                master: Some(c.master),
+                out_fx: Some(c.fx),
+                recording: rec.is_some_and(|r| r.is_recording()),
+                rec_frames: rec.map_or(0, |r| r.frames_written()),
+                ..device(
+                    &c.label,
+                    &c.device,
+                    engine.and_then(|e| e.outputs().get(o)),
+                    Some(c.buffer_ms),
+                )
+            }
         })
         .collect();
     let lanes = (0..config.inputs.len())
@@ -1259,6 +1812,7 @@ fn snapshot(config: &Config, engine: Option<&Engine<CpalBackend>>) -> UiState {
         outputs,
         gains: config.gains.clone(),
         lanes,
+        active_scene: config.active_scene.clone(),
     }
 }
 
@@ -1279,10 +1833,16 @@ mod tests {
             level_db,
             buffer_ms,
             released: false,
+            exclusive: false,
+            exclusive_active: false,
             fx: None,
             duck: None,
             master: None,
+            out_fx: None,
+            recording: false,
+            rec_frames: 0,
             muted: None,
+            routed_apps: Vec::new(),
         }
     }
 
@@ -1296,6 +1856,7 @@ mod tests {
                 outputs: vec![ui_device(true, -120.0, Some(100))],
                 gains: Vec::new(),
                 lanes: Vec::new(),
+                active_scene: None,
             };
             delay.apply(&mut state);
             seen.push(state.inputs[0].level_db);
@@ -1319,6 +1880,7 @@ mod tests {
                     fill_ms: 25.0,
                     ..UiLane::default()
                 }]],
+                active_scene: None,
             };
             delay.apply(&mut state);
             seen.push(state.inputs[0].level_db);
@@ -1348,6 +1910,7 @@ mod tests {
                     muted: false,
                 }]],
                 lanes: vec![vec![UiLane::default()]],
+                active_scene: None,
             };
             delay.apply(&mut state);
             shown.push(state.inputs[0].level_db);
@@ -1392,6 +1955,7 @@ mod tests {
                 outputs: vec![ui_device(true, o0, Some(0)), ui_device(true, o1, Some(0))],
                 gains: vec![vec![g(true), g(false)], vec![g(false), g(true)]],
                 lanes: vec![vec![UiLane::default(); 2]; 2],
+                active_scene: None,
             };
             delay.apply(&mut state);
             dev.push(state.inputs[0].level_db);
@@ -1440,6 +2004,8 @@ mod tests {
             buffer_ms: 30,
             master: Default::default(),
             release_secs: 30,
+            fx: Default::default(),
+            exclusive: false,
         });
         config.gains = vec![vec![Gain {
             db: -6.0,
@@ -1497,6 +2063,7 @@ mod tests {
                 outputs: vec![ui_device(true, o0, Some(0)), ui_device(true, o1, Some(0))],
                 gains: vec![vec![g, g]],
                 lanes: vec![vec![UiLane::default(); 2]],
+                active_scene: None,
             };
             delay.apply(&mut state);
             shown.push(state.inputs[0].level_db);
@@ -1520,6 +2087,7 @@ mod tests {
             ],
             gains: vec![vec![g(-6.0), g(0.0)]],
             lanes: vec![vec![UiLane::default(); 2]],
+            active_scene: None,
         };
         delay.apply(&mut state);
         // Nothing measured yet: the loudest output counts.
@@ -1548,8 +2116,8 @@ mod tests {
     #[test]
     fn explains_a_device_held_by_another_program() {
         let error = "Failed to initialize audio client: OS Error -2004287478 (FormatMessageW() returned error 317) (os error -2004287478)";
-        assert!(explain(error, false).contains("Headset-Mikro"));
-        assert!(explain(error, true).contains("Windows-Audio"));
+        assert!(explain(error, false).contains("headset microphone"));
+        assert!(explain(error, true).contains("Windows Audio"));
         assert!(explain("something else", false).starts_with("something else."));
     }
 

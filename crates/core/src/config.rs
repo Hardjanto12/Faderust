@@ -4,7 +4,10 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use faderust_engine::{DuckSettings, FxSettings};
+use faderust_engine::{
+    DuckSettings, EqBand as EngineEqBand, FxSettings, OutputFxSettings,
+    RecordFormat as EngineRecordFormat, EQ_BANDS,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +45,19 @@ pub struct Fx {
     pub echo_ms: f32,
     pub echo_feedback: f32,
     pub echo_mix: f32,
+    pub comp: bool,
+    pub comp_threshold_db: f32,
+    pub comp_ratio: f32,
+    pub comp_attack_ms: f32,
+    pub comp_release_ms: f32,
+    pub comp_makeup_db: f32,
+    pub limiter: bool,
+    pub limiter_ceiling_db: f32,
+    pub reverb: bool,
+    pub reverb_room: f32,
+    pub reverb_damp: f32,
+    pub reverb_mix: f32,
+    pub pan: f32,
 }
 
 impl Default for Fx {
@@ -65,6 +81,19 @@ impl From<FxSettings> for Fx {
             echo_ms: s.echo_ms,
             echo_feedback: s.echo_feedback,
             echo_mix: s.echo_mix,
+            comp: s.comp,
+            comp_threshold_db: s.comp_threshold_db,
+            comp_ratio: s.comp_ratio,
+            comp_attack_ms: s.comp_attack_ms,
+            comp_release_ms: s.comp_release_ms,
+            comp_makeup_db: s.comp_makeup_db,
+            limiter: s.limiter,
+            limiter_ceiling_db: s.limiter_ceiling_db,
+            reverb: s.reverb,
+            reverb_room: s.reverb_room,
+            reverb_damp: s.reverb_damp,
+            reverb_mix: s.reverb_mix,
+            pan: s.pan,
         }
     }
 }
@@ -84,6 +113,92 @@ impl From<Fx> for FxSettings {
             echo_ms: f.echo_ms,
             echo_feedback: f.echo_feedback,
             echo_mix: f.echo_mix,
+            comp: f.comp,
+            comp_threshold_db: f.comp_threshold_db,
+            comp_ratio: f.comp_ratio,
+            comp_attack_ms: f.comp_attack_ms,
+            comp_release_ms: f.comp_release_ms,
+            comp_makeup_db: f.comp_makeup_db,
+            limiter: f.limiter,
+            limiter_ceiling_db: f.limiter_ceiling_db,
+            reverb: f.reverb,
+            reverb_room: f.reverb_room,
+            reverb_damp: f.reverb_damp,
+            reverb_mix: f.reverb_mix,
+            pan: f.pan,
+        }
+    }
+}
+
+/// One parametric EQ band of an output bus, see [`faderust_engine::EqBand`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EqBand {
+    pub freq_hz: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+impl From<EngineEqBand> for EqBand {
+    fn from(b: EngineEqBand) -> Self {
+        Self {
+            freq_hz: b.freq_hz,
+            gain_db: b.gain_db,
+            q: b.q,
+        }
+    }
+}
+
+impl From<EqBand> for EngineEqBand {
+    fn from(b: EqBand) -> Self {
+        Self {
+            freq_hz: b.freq_hz,
+            gain_db: b.gain_db,
+            q: b.q,
+        }
+    }
+}
+
+/// Output bus processing, see [`faderust_engine::OutputFxSettings`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OutputFx {
+    pub eq_enabled: bool,
+    pub eq: [EqBand; EQ_BANDS],
+    pub comp_amount: f32,
+    pub limiter: bool,
+    pub limiter_ceiling_db: f32,
+    pub delay_ms: f32,
+}
+
+impl Default for OutputFx {
+    fn default() -> Self {
+        OutputFxSettings::default().into()
+    }
+}
+
+impl From<OutputFxSettings> for OutputFx {
+    fn from(s: OutputFxSettings) -> Self {
+        Self {
+            eq_enabled: s.eq_enabled,
+            eq: s.eq.map(Into::into),
+            comp_amount: s.comp_amount,
+            limiter: s.limiter,
+            limiter_ceiling_db: s.limiter_ceiling_db,
+            delay_ms: s.delay_ms,
+        }
+    }
+}
+
+impl From<OutputFx> for OutputFxSettings {
+    fn from(f: OutputFx) -> Self {
+        Self {
+            eq_enabled: f.eq_enabled,
+            eq: f.eq.map(Into::into),
+            comp_amount: f.comp_amount,
+            limiter: f.limiter,
+            limiter_ceiling_db: f.limiter_ceiling_db,
+            delay_ms: f.delay_ms,
         }
     }
 }
@@ -130,13 +245,90 @@ impl From<Duck> for DuckSettings {
     }
 }
 
-/// A named set of fader positions.
+fn default_true() -> bool {
+    true
+}
+
+/// How an auto-routing rule matches a running audio program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
+pub enum RuleMatch {
+    /// Exact executable name, case-insensitive (e.g. `discord.exe`).
+    Exe(String),
+    /// Simple wildcard (`*`) or substring match against exe name or full path (e.g. `*steamapps*`).
+    Pattern(String),
+    /// Automatically matches the currently active (or Alt-Tab sticky) fullscreen/library game.
+    ActiveGame,
+}
+
+impl RuleMatch {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Exe(_) => "EXE",
+            Self::Pattern(_) => "PATH",
+            Self::ActiveGame => "ACTIVE GAME",
+        }
+    }
+
+    pub fn display_value(&self) -> String {
+        match self {
+            Self::Exe(v) | Self::Pattern(v) => v.clone(),
+            Self::ActiveGame => "Fullscreen / Game Library".into(),
+        }
+    }
+}
+
+/// Rule routing matching programs into a virtual category strip (`group:<id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingRule {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub matcher: RuleMatch,
+    /// Target group input device id, e.g. `group:voice`, `group:music`, `group:game`.
+    pub target_group: String,
+}
+
+/// Condition that automatically activates a scene profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
+pub enum SceneTrigger {
+    /// Activates when this executable has an active audio session (case-insensitive).
+    Exe(String),
+    /// Activates while an active/sticky game is detected.
+    ActiveGame,
+}
+
+impl SceneTrigger {
+    pub fn badge(&self) -> String {
+        match self {
+            Self::Exe(exe) => format!("AUTO: {exe}"),
+            Self::ActiveGame => "AUTO: Active Game".into(),
+        }
+    }
+}
+
+/// A named scene / preset: fader positions, mutes, masters, optional FX, and auto-switch triggers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preset {
     pub name: String,
     /// `gains[input][output]`, like [`Config::gains`].
     pub gains: Vec<Vec<Gain>>,
+    #[serde(default)]
+    pub input_mutes: Vec<bool>,
+    #[serde(default)]
+    pub output_masters: Vec<Gain>,
+    /// When true, loading this scene also applies `input_fx` and `output_fx`.
+    #[serde(default)]
+    pub include_fx: bool,
+    #[serde(default)]
+    pub input_fx: Vec<Fx>,
+    #[serde(default)]
+    pub output_fx: Vec<OutputFx>,
+    #[serde(default)]
+    pub auto_triggers: Vec<SceneTrigger>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,6 +346,13 @@ pub struct OutputEntry {
     /// multipoint; 0 keeps it open.
     #[serde(default = "default_release_secs", alias = "releaseAfterS")]
     pub release_secs: u32,
+    /// Per-output processing: 6-band EQ, limiter, sync delay.
+    #[serde(default)]
+    pub fx: OutputFx,
+    /// Open this output in WASAPI Exclusive Mode (auto-falls back to Shared Mode
+    /// if Exclusive cannot be opened).
+    #[serde(default)]
+    pub exclusive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -167,6 +366,79 @@ impl Default for Gain {
         Self {
             db: 0.0,
             muted: false,
+        }
+    }
+}
+
+/// Output file format for recordings, see [`faderust_engine::RecordFormat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecordFormat {
+    #[default]
+    WavF32,
+    WavI24,
+    WavI16,
+    AiffI16,
+    AiffI24,
+}
+
+impl RecordFormat {
+    pub const ALL: [RecordFormat; 5] = [
+        Self::WavF32,
+        Self::WavI24,
+        Self::WavI16,
+        Self::AiffI16,
+        Self::AiffI24,
+    ];
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::WavF32 | Self::WavI24 | Self::WavI16 => "wav",
+            Self::AiffI16 | Self::AiffI24 => "aiff",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WavF32 => "WAV 32-bit Float",
+            Self::WavI24 => "WAV 24-bit PCM",
+            Self::WavI16 => "WAV 16-bit PCM",
+            Self::AiffI16 => "AIFF 16-bit PCM",
+            Self::AiffI24 => "AIFF 24-bit PCM",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::WavF32 => "WAV 32F",
+            Self::WavI24 => "WAV 24",
+            Self::WavI16 => "WAV 16",
+            Self::AiffI16 => "AIFF 16",
+            Self::AiffI24 => "AIFF 24",
+        }
+    }
+}
+
+impl From<EngineRecordFormat> for RecordFormat {
+    fn from(f: EngineRecordFormat) -> Self {
+        match f {
+            EngineRecordFormat::WavF32 => Self::WavF32,
+            EngineRecordFormat::WavI24 => Self::WavI24,
+            EngineRecordFormat::WavI16 => Self::WavI16,
+            EngineRecordFormat::AiffI16 => Self::AiffI16,
+            EngineRecordFormat::AiffI24 => Self::AiffI24,
+        }
+    }
+}
+
+impl From<RecordFormat> for EngineRecordFormat {
+    fn from(f: RecordFormat) -> Self {
+        match f {
+            RecordFormat::WavF32 => Self::WavF32,
+            RecordFormat::WavI24 => Self::WavI24,
+            RecordFormat::WavI16 => Self::WavI16,
+            RecordFormat::AiffI16 => Self::AiffI16,
+            RecordFormat::AiffI24 => Self::AiffI24,
         }
     }
 }
@@ -192,6 +464,30 @@ pub struct Config {
     /// Sounds of the soundboard, see [`faderust_engine::soundboard`].
     #[serde(default)]
     pub sounds: Vec<Sound>,
+    /// Default directory for recordings (empty = ask every time / default).
+    #[serde(default)]
+    pub record_dir: String,
+    /// File format used for new output & multitrack recordings.
+    #[serde(default)]
+    pub record_format: RecordFormat,
+    /// Use full 256-tap Sinc resampling for same-rate drift correction.
+    #[serde(default)]
+    pub hq_drift: bool,
+    /// Automatic per-app routing rules targeting `group:<id>` strips.
+    #[serde(default)]
+    pub routing_rules: Vec<RoutingRule>,
+    /// Auto-park matched apps onto a quiet Faderust Cable to avoid double audio.
+    #[serde(default = "default_true")]
+    pub auto_park_routed: bool,
+    /// Currently active scene/preset name, if any.
+    #[serde(default)]
+    pub active_scene: Option<String>,
+    /// Scene to return to when an auto-switched trigger exits.
+    #[serde(default)]
+    pub default_scene: Option<String>,
+    /// Automatically switch scenes based on `Preset::auto_triggers`.
+    #[serde(default)]
+    pub auto_switch_scenes: bool,
 }
 
 /// One button of the soundboard.
@@ -247,6 +543,7 @@ impl Config {
                 .buffer_ms
                 .clamp(*BUFFER_RANGE.start(), *BUFFER_RANGE.end());
             o.release_secs = o.release_secs.min(3600);
+            o.fx = OutputFxSettings::from(o.fx).sanitized().into();
         }
         self
     }
@@ -275,23 +572,67 @@ impl Config {
 
     /// Stores the current faders as preset `name`, replacing one of that name.
     pub fn save_preset(&mut self, name: &str) {
+        self.save_scene(name, true, Vec::new());
+    }
+
+    /// Stores the current mixer state as a named scene profile.
+    pub fn save_scene(&mut self, name: &str, include_fx: bool, auto_triggers: Vec<SceneTrigger>) {
         let preset = Preset {
             name: name.to_string(),
             gains: self.gains.clone(),
+            input_mutes: self.inputs.iter().map(|i| i.muted).collect(),
+            output_masters: self.outputs.iter().map(|o| o.master).collect(),
+            include_fx,
+            input_fx: if include_fx {
+                self.inputs.iter().map(|i| i.fx).collect()
+            } else {
+                Vec::new()
+            },
+            output_fx: if include_fx {
+                self.outputs.iter().map(|o| o.fx).collect()
+            } else {
+                Vec::new()
+            },
+            auto_triggers,
         };
         match self.presets.iter_mut().find(|p| p.name == name) {
             Some(p) => *p = preset,
             None => self.presets.push(preset),
         }
+        self.active_scene = Some(name.to_string());
     }
 
-    /// Sets the faders from preset `name`. False if there is none.
+    /// Sets the faders (and mutes, masters, optional FX) from scene/preset `name`.
+    /// Returns false if there is no scene with that name.
     pub fn load_preset(&mut self, name: &str) -> bool {
-        let Some(p) = self.presets.iter().find(|p| p.name == name) else {
+        let Some(p) = self.presets.iter().find(|p| p.name == name).cloned() else {
             return false;
         };
-        self.gains = p.gains.clone();
+        self.gains = p.gains;
         fit_gains(&mut self.gains, self.inputs.len(), self.outputs.len());
+        for (i, muted) in p.input_mutes.iter().enumerate() {
+            if let Some(input) = self.inputs.get_mut(i) {
+                input.muted = *muted;
+            }
+        }
+        for (o, master) in p.output_masters.iter().enumerate() {
+            if let Some(output) = self.outputs.get_mut(o) {
+                output.master = *master;
+            }
+        }
+        if p.include_fx {
+            for (i, fx) in p.input_fx.iter().enumerate() {
+                if let Some(input) = self.inputs.get_mut(i) {
+                    input.fx = FxSettings::from(*fx).sanitized().into();
+                }
+            }
+            for (o, fx) in p.output_fx.iter().enumerate() {
+                if let Some(output) = self.outputs.get_mut(o) {
+                    output.fx = OutputFxSettings::from(*fx).sanitized().into();
+                }
+            }
+        }
+        self.active_scene = Some(name.to_string());
         true
     }
 
@@ -305,6 +646,12 @@ impl Config {
 
     pub fn delete_preset(&mut self, name: &str) {
         self.presets.retain(|p| p.name != name);
+        if self.active_scene.as_deref() == Some(name) {
+            self.active_scene = None;
+        }
+        if self.default_scene.as_deref() == Some(name) {
+            self.default_scene = None;
+        }
     }
 
     pub fn load(path: &Path) -> io::Result<Option<Self>> {
@@ -357,6 +704,8 @@ mod tests {
                     buffer_ms: 30,
                     master: Default::default(),
                     release_secs: 30,
+                    fx: OutputFx::default(),
+                    exclusive: false,
                 },
                 OutputEntry {
                     label: "Kopfhörer".into(),
@@ -364,6 +713,8 @@ mod tests {
                     buffer_ms: 80,
                     master: Default::default(),
                     release_secs: 30,
+                    fx: OutputFx::default(),
+                    exclusive: false,
                 },
             ],
             gains: vec![],
@@ -371,6 +722,14 @@ mod tests {
             usb_cable: false,
             usb_cables: 1,
             sounds: Vec::new(),
+            record_dir: String::new(),
+            record_format: RecordFormat::default(),
+            hq_drift: false,
+            routing_rules: Vec::new(),
+            auto_park_routed: true,
+            active_scene: None,
+            default_scene: None,
+            auto_switch_scenes: false,
         }
         .normalized()
     }
@@ -399,6 +758,20 @@ mod tests {
         };
         c.inputs[0].fx.gate = true;
         c.inputs[0].fx.low_cut_hz = 80.0;
+        c.inputs[0].fx.comp = true;
+        c.inputs[0].fx.comp_threshold_db = -18.0;
+        c.inputs[0].fx.comp_ratio = 6.0;
+        c.inputs[0].fx.limiter = true;
+        c.inputs[0].fx.limiter_ceiling_db = -0.5;
+        c.inputs[0].fx.reverb = true;
+        c.inputs[0].fx.reverb_room = 0.7;
+        c.inputs[0].fx.pan = -0.25;
+        c.outputs[0].fx.eq_enabled = true;
+        c.outputs[0].fx.eq[2].gain_db = 3.5;
+        c.outputs[0].fx.limiter = true;
+        c.outputs[0].fx.delay_ms = 42.0;
+        c.record_dir = "C:\\Recordings".into();
+        c.record_format = RecordFormat::AiffI24;
         c.save_preset("Abend");
         c.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), Some(c));
@@ -555,5 +928,46 @@ mod tests {
         c.duck_after_remove(1);
         assert_eq!(c.inputs[0].duck.trigger, None);
         assert_eq!(c.inputs[1].duck.trigger, Some(1));
+    }
+
+    #[test]
+    fn routing_rules_and_scenes_round_trip_and_load_legacy() {
+        // Legacy preset TOML without scene fields loads cleanly.
+        let legacy: Config = toml::from_str(
+            "[[inputs]]\nlabel = \"Mic\"\ndevice = \"x\"\n[[presets]]\nname = \"Old\"\ngains = [[{ db = -3.0, muted = false }]]\n",
+        )
+        .unwrap();
+        assert!(legacy.routing_rules.is_empty());
+        assert!(legacy.auto_park_routed);
+        assert!(!legacy.auto_switch_scenes);
+        assert_eq!(legacy.presets[0].name, "Old");
+        assert!(!legacy.presets[0].include_fx);
+        assert!(legacy.presets[0].auto_triggers.is_empty());
+
+        let mut c = sample();
+        c.routing_rules.push(RoutingRule {
+            id: "r1".into(),
+            enabled: true,
+            matcher: RuleMatch::Exe("discord.exe".into()),
+            target_group: "group:voice".into(),
+        });
+        c.routing_rules.push(RoutingRule {
+            id: "r2".into(),
+            enabled: true,
+            matcher: RuleMatch::ActiveGame,
+            target_group: "group:game".into(),
+        });
+        c.save_scene("Gaming", true, vec![SceneTrigger::ActiveGame]);
+        c.auto_switch_scenes = true;
+        c.default_scene = Some("Gaming".into());
+
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.routing_rules, c.routing_rules);
+        assert_eq!(back.active_scene.as_deref(), Some("Gaming"));
+        assert_eq!(back.default_scene.as_deref(), Some("Gaming"));
+        assert!(back.auto_switch_scenes);
+        assert!(back.presets[0].include_fx);
+        assert_eq!(back.presets[0].auto_triggers, vec![SceneTrigger::ActiveGame]);
     }
 }
