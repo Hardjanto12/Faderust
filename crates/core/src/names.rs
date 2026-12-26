@@ -1,12 +1,25 @@
-//! Names of Faderust's own virtual cables ("Speakers (Faderust Cable 2)") and
-//! how to pair the two ends of a cable. Mirrors the matching in the GUI.
+//! Names of Faderust's own virtual cables ("Speakers (Faderust Music)",
+//! "Speakers (Faderust Cable 2)") and how to pair the two ends of a cable.
+//! Mirrors the matching in the GUI.
 
-/// Which Faderust USB cable a device name belongs to ("faderust cable 2"), if any.
+/// Which Faderust USB cable a device name belongs to ("faderust music",
+/// "faderust cable 2", …), lowercase, if any.
 pub fn own_cable(name: &str) -> Option<String> {
     let n = name.to_lowercase();
-    let start = n.rfind("(faderust cable")?;
+    let start = n.rfind("(faderust ")?;
     let end = n[start..].find(')')? + start;
     Some(n[start + 1..end].to_string())
+}
+
+/// Original-case product name inside `(...)` for a Faderust virtual cable.
+pub fn own_cable_original(name: &str) -> Option<&str> {
+    let bytes = name.as_bytes();
+    let pat = b"(faderust ";
+    let start = (0..bytes.len().checked_sub(pat.len())? + 1)
+        .rev()
+        .find(|&i| bytes[i..i + pat.len()].eq_ignore_ascii_case(pat))?;
+    let end = name[start..].find(')')? + start;
+    name.get(start + 1..end)
 }
 
 /// One of Faderust's own virtual cables, by name.
@@ -43,28 +56,15 @@ pub fn cable_counterpart(output: &str, recordings: &[String]) -> String {
     }
 }
 
-/// "Speakers (Faderust Cable 2)" reads as "Faderust Kabel 2 (Wiedergabe)":
+/// "Speakers (Faderust Music)" reads as "Faderust Music (Playback)":
 /// the cable's name first, then which end it is. Other devices keep their name.
 pub fn device_label(name: &str) -> String {
-    let Some(own) = own_cable(name) else {
+    let Some(cable_name) = own_cable_original(name) else {
         return name.to_string();
-    };
-    let digits: String = own
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let nr = if digits.is_empty() || digits == "1" {
-        String::new()
-    } else {
-        format!(" {digits}")
     };
     // Lowercasing can change the byte length: index the lowercased copy.
     let lower = name.to_lowercase();
-    let head = lower[..lower.rfind("(faderust cable").unwrap_or(0)]
+    let head = lower[..lower.rfind("(faderust ").unwrap_or(0)]
         .trim()
         .to_string();
     let starts = |words: &[&str]| words.iter().any(|w| head.starts_with(w));
@@ -77,11 +77,11 @@ pub fn device_label(name: &str) -> String {
         "digital",
         "playback",
     ]) {
-        format!("Faderust Cable{nr} (Playback)")
+        format!("{cable_name} (Playback)")
     } else if starts(&["microphone", "mikrofon", "recording"]) {
-        format!("Faderust Cable{nr} (Recording)")
+        format!("{cable_name} (Recording)")
     } else {
-        format!("Faderust Cable{nr}")
+        cable_name.to_string()
     }
 }
 
@@ -105,11 +105,22 @@ mod tests {
             own_cable("Speakers (Faderust Cable 2)").as_deref(),
             Some("faderust cable 2")
         );
+        assert_eq!(
+            own_cable("Speakers (Faderust Music)").as_deref(),
+            Some("faderust music")
+        );
         assert!(!is_cable("Realtek Audio"));
-        let rec = vec!["Microphone (Faderust Cable 2)".to_string()];
+        let rec = vec![
+            "Microphone (Faderust Cable 2)".to_string(),
+            "Microphone (Faderust Music)".to_string(),
+        ];
         assert_eq!(
             cable_counterpart("Lautsprecher (Faderust Cable 2)", &rec),
             rec[0]
+        );
+        assert_eq!(
+            cable_counterpart("Speakers (Faderust Music)", &rec),
+            rec[1]
         );
         assert_eq!(
             cable_counterpart("CABLE Input (VB-Audio)", &[]),
@@ -126,6 +137,14 @@ mod tests {
         assert_eq!(
             device_label("Microphone (Faderust Cable 3)"),
             "Faderust Cable 3 (Recording)"
+        );
+        assert_eq!(
+            device_label("Speakers (Faderust Music)"),
+            "Faderust Music (Playback)"
+        );
+        assert_eq!(
+            device_label("Microphone (Faderust Game)"),
+            "Faderust Game (Recording)"
         );
         assert_eq!(device_label("Realtek"), "Realtek");
     }

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use faderust_usbcable::device::MAX_CABLES;
+use faderust_usbcable::device::{CableSpec, MAX_CABLES};
 use faderust_usbcable::server::{Server, Stopper, DEFAULT_PORT};
 use serde::Serialize;
 
@@ -49,6 +49,8 @@ pub struct Status {
     pub count: usize,
     /// For each cable: a host is attached to it.
     pub attached: Vec<bool>,
+    /// Active UAC2 sample rate (Hz) selected by Windows for each cable.
+    pub rates: Vec<u32>,
 }
 
 /// Number of cables from the configuration, kept within the limits.
@@ -69,15 +71,23 @@ pub fn status(configured: u8) -> Status {
         attached: (0..count)
             .map(|i| running.as_ref().is_some_and(|(s, _)| s.attached(i)))
             .collect(),
+        rates: (0..count)
+            .map(|i| {
+                running
+                    .as_ref()
+                    .and_then(|(s, _)| s.active_rate(i))
+                    .unwrap_or(faderust_usbcable::device::DEFAULT_RATE)
+            })
+            .collect(),
     }
 }
 
 /// Binds the server's port; a server that was stopped a moment ago may
 /// still hold it.
-fn bind(count: usize) -> Result<Server, String> {
+fn bind_specs(specs: Vec<CableSpec>) -> Result<Server, String> {
     let mut last = None;
     for _ in 0..10 {
-        match Server::bind_cables(DEFAULT_PORT, count) {
+        match Server::bind_specs(DEFAULT_PORT, specs.clone()) {
             Ok(server) => return Ok(server),
             Err(e) => last = Some(e),
         }
@@ -93,12 +103,12 @@ fn bind(count: usize) -> Result<Server, String> {
 /// How often the cables' gaps are looked at.
 const GAP_REPORT_EVERY: Duration = Duration::from_secs(30);
 
-/// A 24-bit peak in dBFS, "-" when silent.
+/// A 32-bit PCM peak in dBFS, "-" when silent.
 fn peak_db(peak: u32) -> String {
     if peak == 0 {
         return "-".to_string();
     }
-    format!("{:.1} dB", 20.0 * (peak as f32 / (1 << 23) as f32).log10())
+    format!("{:.1} dB", 20.0 * (peak as f64 / (1u64 << 31) as f64).log10())
 }
 
 /// Writes a line for every cable that carried sound (or gaps) since the last
@@ -137,15 +147,25 @@ fn report_gaps(generation: u64, rings: &[std::sync::Arc<faderust_usbcable::ring:
     }
 }
 
-/// Starts the server for `count` cables (and its attach watcher) unless it
-/// runs.
+/// Starts the server for `count` legacy cables unless it runs.
 pub fn start(count: usize) -> Result<(), String> {
     let count = count.clamp(1, MAX_CABLES);
+    let specs = (0..count).map(CableSpec::legacy).collect();
+    start_specs(specs)
+}
+
+/// Starts the server for custom [`CableSpec`] entries unless it runs.
+pub fn start_specs(mut specs: Vec<CableSpec>) -> Result<(), String> {
+    if specs.is_empty() {
+        specs.push(CableSpec::legacy(0));
+    }
+    specs.truncate(MAX_CABLES);
+    let count = specs.len();
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     if running.is_some() {
         return Ok(());
     }
-    let server = bind(count)?;
+    let server = bind_specs(specs)?;
     let stopper = server.stopper();
     let rings: Vec<_> = (0..count).map(|cable| server.ring(cable)).collect();
     *running = Some((stopper.clone(), count));
@@ -274,9 +294,10 @@ mod sys {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let script = dir.join("setup.ps1");
-        // Windows PowerShell 5 reads a file without byte order mark as ANSI.
+        // Windows PowerShell 5 reads a file without a UTF-8 BOM as ANSI, but a
+        // double BOM causes PowerShell to treat line 1's `#` as a command name.
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(SCRIPT.as_bytes());
+        bytes.extend_from_slice(SCRIPT.trim_start_matches('\u{FEFF}').as_bytes());
         std::fs::write(&script, bytes).map_err(|e| e.to_string())?;
         let user = format!(
             "{}\\{}",
@@ -301,12 +322,20 @@ mod sys {
             return Ok(());
         }
         let why = std::fs::read_to_string(dir.join("result.txt")).unwrap_or_default();
-        Err(if why.trim().is_empty() {
-            // Declining the administrator prompt ends up here.
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            stderr.trim().to_string()
-        } else {
+        Err(if !why.trim().is_empty() {
             why.trim().to_string()
+        } else {
+            // Declining the administrator prompt or an early PowerShell failure ends up here.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = stderr.trim();
+            if msg.is_empty() {
+                format!(
+                    "Setup failed (exit code {})",
+                    output.status.code().unwrap_or(-1)
+                )
+            } else {
+                msg.to_string()
+            }
         })
     }
 }

@@ -631,6 +631,14 @@ pub enum Edit {
     UsbCount(u8),
     UsbRemove,
     UsbRepair,
+    CableAdd,
+    CableRemove(usize),
+    CableName(usize, String),
+    CableProfile(usize, faderust_core::config::CableProfile),
+    CableDirect(usize, bool),
+    CableBufferMs(usize, u16),
+    CableResampler(usize, faderust_core::config::ResamplerQuality),
+    CableApply,
     NetPair,
     NetPairStop,
     NetUnpair(String),
@@ -2003,9 +2011,14 @@ impl App {
             all_designs: false,
             profile_name: String::new(),
             sample: (
-                Out::sample("Lautsprecher", "Kopfhörer (EarFun)", -6.0, -20.0),
+                Out::sample(
+                    &i18n::tr("Lautsprecher"),
+                    &i18n::tr("Kopfhörer (EarFun)"),
+                    -6.0,
+                    -20.0,
+                ),
                 Strip::sample(
-                    "Netzwerk",
+                    &i18n::tr("Netzwerk"),
                     faderust_core::net::ID,
                     false,
                     vec![true, true, false, false],
@@ -2332,7 +2345,18 @@ impl App {
                 "Freigegeben".to_string()
             } else {
                 let base = d.device_name.clone().unwrap_or_else(|| d.device.clone());
-                if d.exclusive && d.exclusive_active {
+                if let Some(rate) = d.direct_active_rate {
+                    let khz = if rate % 1000 == 0 {
+                        format!("{} kHz", rate / 1000)
+                    } else {
+                        format!("{:.1} kHz", rate as f32 / 1000.0)
+                    };
+                    if is_opencode() {
+                        format!("[DIRECT {khz}] {base}")
+                    } else {
+                        format!("DIRECT {khz} · {base}")
+                    }
+                } else if d.exclusive && d.exclusive_active {
                     if is_opencode() {
                         format!("[EXCL] {base}")
                     } else {
@@ -3548,6 +3572,75 @@ impl App {
                     move || faderust_core::set_usb_cable_count(n, &core),
                     |r| Message::Loaded(Loaded::Done(Then::Usb, r)),
                 ));
+            }
+            Edit::CableAdd => self.draft_edit(|c| {
+                let mut cables = c.resolved_cables();
+                if cables.len() < 8 {
+                    let idx = cables.len();
+                    cables.push(faderust_core::config::CableConfig {
+                        name: format!("Faderust Cable {}", idx + 1),
+                        profile: faderust_core::config::CableProfile::Balanced,
+                        buffer_ms: None,
+                        resampler: None,
+                        direct_mode: false,
+                    });
+                    c.usb_cables = cables.len() as u8;
+                    c.cables = cables;
+                }
+            }),
+            Edit::CableRemove(idx) => self.draft_edit(|c| {
+                let mut cables = c.resolved_cables();
+                if cables.len() > 1 && idx < cables.len() {
+                    cables.remove(idx);
+                    c.usb_cables = cables.len() as u8;
+                    c.cables = cables;
+                }
+            }),
+            Edit::CableName(idx, name) => self.draft_edit(|c| {
+                let mut cables = c.resolved_cables();
+                if let Some(entry) = cables.get_mut(idx) {
+                    entry.name = name;
+                }
+                c.cables = cables;
+            }),
+            Edit::CableProfile(idx, profile) => self.draft_edit(|c| {
+                let mut cables = c.resolved_cables();
+                if let Some(entry) = cables.get_mut(idx) {
+                    entry.profile = profile;
+                }
+                c.cables = cables;
+            }),
+            Edit::CableDirect(idx, on) => self.draft_edit(|c| {
+                let mut cables = c.resolved_cables();
+                if let Some(entry) = cables.get_mut(idx) {
+                    entry.direct_mode = on;
+                }
+                c.cables = cables;
+            }),
+            Edit::CableBufferMs(idx, ms) => self.draft_edit(|c| {
+                let mut cables = c.resolved_cables();
+                if let Some(entry) = cables.get_mut(idx) {
+                    entry.buffer_ms = Some(ms);
+                }
+                c.cables = cables;
+            }),
+            Edit::CableResampler(idx, q) => self.draft_edit(|c| {
+                let mut cables = c.resolved_cables();
+                if let Some(entry) = cables.get_mut(idx) {
+                    entry.resampler = Some(q);
+                }
+                c.cables = cables;
+            }),
+            Edit::CableApply => {
+                if let Some(draft) = &self.draft {
+                    let cables = draft.resolved_cables();
+                    let core = Arc::clone(&self.core);
+                    self.usb_busy = true;
+                    self.jobs.push(blocking(
+                        move || faderust_core::set_usb_cables(cables, &core),
+                        |r| Message::Loaded(Loaded::Done(Then::Usb, r)),
+                    ));
+                }
             }
             Edit::NetPair => {
                 self.net_error.clear();

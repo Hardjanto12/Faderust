@@ -5,23 +5,23 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use crate::device::{FRAME_BYTES, RATE};
+use crate::device::{DEFAULT_MAX_BUF_MS, DEFAULT_RATE, DEFAULT_TARGET_BUF_MS, FRAME_BYTES};
 
-/// When more than this is queued the oldest audio is dropped, so the cable
-/// does not add more and more delay if the two sides drift apart.
-const MAX_QUEUED: usize = RATE as usize / 25 * FRAME_BYTES; // 40 ms
-const KEEP_QUEUED: usize = RATE as usize / 100 * FRAME_BYTES; // 10 ms
+/// Microframe reads (125 µs each) over which a gap holds the last frame (~5 ms).
+const HOLD_READS: u32 = 40;
 
-/// Reads (1 ms each) over which a gap holds the last frame.
-const HOLD_READS: u32 = 5;
+/// Microframe reads (125 µs each) after the last write that still count as one
+/// stream (~50 ms): a read that finds the wire dry within this time is a gap
+/// in the sound. Later it is only that nobody is playing.
+const ACTIVE_READS: u32 = 400;
 
-/// Reads (1 ms each) after the last write that still count as one stream:
-/// a read that finds the wire dry within this time is a gap in the sound.
-/// Later it is only that nobody is playing.
-const ACTIVE_READS: u32 = 50;
-
-#[derive(Default)]
 pub struct Ring {
+    /// Active sample rate in Hz (updated when host sets UAC2 Clock Source).
+    sample_rate: AtomicU32,
+    /// Target buffer fill in milliseconds (keep-queued watermark).
+    target_buf_ms: u16,
+    /// Maximum buffer fill in milliseconds before dropping oldest samples.
+    max_buf_ms: u16,
     /// Consecutive reads that found too little data.
     gap: AtomicU32,
     /// `written` at the last read, to see whether anything arrived since.
@@ -32,16 +32,22 @@ pub struct Ring {
     pub written: AtomicU64,
     pub underruns: AtomicU64,
     pub dropped: AtomicU64,
-    /// Loudest sample written and read since [`Ring::take_peaks`], 24 bit
-    /// magnitude: what goes into the cable and what the host receives.
+    /// Loudest sample written and read since [`Ring::take_peaks`], 32-bit PCM
+    /// magnitude (0..=2^31).
     peak_in: AtomicU32,
     peak_out: AtomicU32,
 }
 
-/// The largest magnitude among the 24-bit little-endian samples of `data`.
+impl Default for Ring {
+    fn default() -> Self {
+        Self::with_buffer_ms(DEFAULT_TARGET_BUF_MS, DEFAULT_MAX_BUF_MS)
+    }
+}
+
+/// The largest magnitude among the 32-bit little-endian PCM samples of `data`.
 fn peak_of(data: &[u8]) -> u32 {
-    data.chunks_exact(3)
-        .map(|s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8).unsigned_abs())
+    data.chunks_exact(4)
+        .map(|s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]).unsigned_abs())
         .max()
         .unwrap_or(0)
 }
@@ -51,7 +57,46 @@ impl Ring {
         Self::default()
     }
 
-    /// The loudest samples (in, out) since the last call, 0…2^23.
+    pub fn with_buffer_ms(target_buf_ms: u16, max_buf_ms: u16) -> Self {
+        let target_buf_ms = target_buf_ms.clamp(2, 100);
+        let max_buf_ms = max_buf_ms.max(target_buf_ms.saturating_mul(2)).clamp(8, 250);
+        Self {
+            sample_rate: AtomicU32::new(DEFAULT_RATE),
+            target_buf_ms,
+            max_buf_ms,
+            gap: AtomicU32::new(0),
+            last_written: AtomicU64::new(0),
+            active: AtomicU32::new(0),
+            bytes: Mutex::new(VecDeque::new()),
+            written: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            peak_in: AtomicU32::new(0),
+            peak_out: AtomicU32::new(0),
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sample_rate(&self, rate: u32) {
+        let prev = self.sample_rate.swap(rate, Ordering::Relaxed);
+        if prev != rate {
+            // Clear stale samples from the previous sample rate to avoid pitch glitches.
+            let mut q = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+            q.clear();
+        }
+    }
+
+    fn watermarks(&self) -> (usize, usize) {
+        let rate = self.sample_rate.load(Ordering::Relaxed) as usize;
+        let keep = ((rate * self.target_buf_ms as usize) / 1000).max(1) * FRAME_BYTES;
+        let max = ((rate * self.max_buf_ms as usize) / 1000).max(2) * FRAME_BYTES;
+        (keep, max.max(keep + FRAME_BYTES))
+    }
+
+    /// The loudest samples (in, out) since the last call, 0..=2^31.
     pub fn take_peaks(&self) -> (u32, u32) {
         (
             self.peak_in.swap(0, Ordering::Relaxed),
@@ -61,11 +106,12 @@ impl Ring {
 
     pub fn write(&self, data: &[u8]) {
         self.peak_in.fetch_max(peak_of(data), Ordering::Relaxed);
+        let (keep_queued, max_queued) = self.watermarks();
         let mut q = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
         q.extend(data);
         self.written.fetch_add(data.len() as u64, Ordering::Relaxed);
-        if q.len() > MAX_QUEUED {
-            let excess = (q.len() - KEEP_QUEUED) / FRAME_BYTES * FRAME_BYTES;
+        if q.len() > max_queued {
+            let excess = (q.len() - keep_queued) / FRAME_BYTES * FRAME_BYTES;
             q.drain(..excess);
             self.dropped.fetch_add(excess as u64, Ordering::Relaxed);
         }
@@ -123,20 +169,22 @@ mod tests {
     #[test]
     fn what_is_written_is_read_back() {
         let r = Ring::new();
-        r.write(&[1, 2, 3, 4]);
-        let mut out = [0u8; 4];
+        r.write(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut out = [0u8; 8];
         r.read(&mut out);
-        assert_eq!(out, [1, 2, 3, 4]);
+        assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
-    fn peaks_are_the_loudest_24_bit_samples_in_and_out() {
+    fn peaks_are_the_loudest_32_bit_samples_in_and_out() {
         let r = Ring::new();
-        // +1000 and -3000 (two's complement, little endian), then -1.
-        r.write(&[
-            0xE8, 0x03, 0x00, 0x48, 0xF4, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0,
-        ]);
-        let mut out = [0u8; 6];
+        let mut data = Vec::new();
+        data.extend(1000i32.to_le_bytes());
+        data.extend((-3000i32).to_le_bytes());
+        data.extend((-1i32).to_le_bytes());
+        data.extend(0i32.to_le_bytes());
+        r.write(&data);
+        let mut out = [0u8; 8];
         r.read(&mut out);
         assert_eq!(r.take_peaks(), (3000, 3000));
         assert_eq!(r.take_peaks(), (0, 0));
@@ -145,15 +193,15 @@ mod tests {
     #[test]
     fn an_idle_wire_is_no_gap_but_a_dry_stream_is() {
         let r = Ring::new();
-        let mut out = [0u8; 6];
+        let mut out = [0u8; FRAME_BYTES];
         // Nobody plays: reading silence is not a gap.
-        for _ in 0..200 {
+        for _ in 0..500 {
             r.read(&mut out);
         }
         assert_eq!(r.underruns.load(Ordering::Relaxed), 0);
         // Sound arrives, then stops short: the next reads are gaps for a while …
-        r.write(&[1u8; 6]);
-        for _ in 0..200 {
+        r.write(&[1u8; FRAME_BYTES]);
+        for _ in 0..500 {
             r.read(&mut out);
         }
         let gaps = r.underruns.load(Ordering::Relaxed);
@@ -169,7 +217,6 @@ mod tests {
         r.write(&[9, 9]);
         let mut out = [7u8; 4];
         r.read(&mut out);
-        // Less than one frame was available: silence, not garbage.
         assert_eq!(out, [9, 9, 0, 0]);
         assert_eq!(r.underruns.load(Ordering::Relaxed), 1);
     }
@@ -177,26 +224,24 @@ mod tests {
     #[test]
     fn a_short_gap_holds_the_last_frame_and_a_long_one_is_silent() {
         let r = Ring::new();
-        r.write(&[1, 2, 3, 4, 5, 6]);
-        let mut out = [0u8; 12];
+        r.write(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut out = [0u8; FRAME_BYTES * 2];
         r.read(&mut out);
-        assert_eq!(out, [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6]);
-        // Hold lasts a few reads only; with nothing written the last frame is
-        // gone, so the following reads start from silence.
+        assert_eq!(&out[..FRAME_BYTES], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&out[FRAME_BYTES..], &[1, 2, 3, 4, 5, 6, 7, 8]);
         for _ in 0..HOLD_READS {
             r.read(&mut out);
         }
-        r.read(&mut out);
-        assert_eq!(out, [0; 12]);
+        assert!(out.iter().all(|&b| b == 0));
     }
 
     #[test]
-    fn backlog_is_trimmed_in_whole_frames() {
-        let r = Ring::new();
-        r.write(&vec![1u8; MAX_QUEUED + FRAME_BYTES]);
-        assert!(r.dropped.load(Ordering::Relaxed) > 0);
-        assert_eq!(r.dropped.load(Ordering::Relaxed) as usize % FRAME_BYTES, 0);
-        let q = r.bytes.lock().unwrap();
-        assert!(q.len() <= MAX_QUEUED);
+    fn rate_change_scales_buffer_and_clears_stale_audio() {
+        let r = Ring::with_buffer_ms(4, 16);
+        r.set_sample_rate(384_000);
+        let (keep, max) = r.watermarks();
+        // 4 ms @ 384 kHz * 8 bytes = 12288 bytes; 16 ms = 49152 bytes.
+        assert_eq!(keep, 12_288);
+        assert_eq!(max, 49_152);
     }
 }

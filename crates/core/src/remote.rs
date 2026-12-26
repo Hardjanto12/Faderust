@@ -753,6 +753,7 @@ mod tests {
             presets: vec![],
             usb_cable: false,
             usb_cables: 1,
+            cables: Vec::new(),
             sounds: Vec::new(),
             record_dir: String::new(),
             record_format: Default::default(),

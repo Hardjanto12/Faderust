@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::backend::{AudioBackend, BackendError, DeviceInfo, OutputMode, StreamFormat};
 use crate::duck::{InputDuck, Levels};
 use crate::fx::InputFx;
-use crate::lane::{lane, LaneSpec, LaneStats};
+use crate::lane::{lane, LaneSpec, LaneStats, ResamplerQuality};
 use crate::matrix::MixMatrix;
 use crate::meter::PeakMeter;
 use crate::node::{DuckLink, InputCommand, InputNode, NodeHandle, OutputCommand, OutputNode};
@@ -23,6 +23,11 @@ use crate::recorder::Recorder;
 pub struct InputConfig {
     /// Device id, or part of the device name (case-insensitive).
     pub device: String,
+    /// Per-lane resampler quality profile (Fast for Game, HqSinc for Music, etc.).
+    pub resampler_quality: ResamplerQuality,
+    /// Enables Smart Direct / Auto-Rate bit-perfect passthrough when routed solo
+    /// to a WASAPI Exclusive output.
+    pub direct_mode: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +191,8 @@ pub struct SlotState {
     pub device: Option<(DeviceInfo, StreamFormat)>,
     /// True when an output is currently running in Exclusive Mode.
     pub exclusive_active: bool,
+    /// Active bit-perfect Direct sample rate (Hz) when Smart Direct is engaged.
+    pub direct_active_rate: Option<u32>,
     pub meter: Arc<PeakMeter>,
     /// Stream errors since the engine started.
     pub stream_errors: Arc<AtomicU64>,
@@ -307,6 +314,7 @@ fn slot(pattern: &str) -> SlotState {
         pattern: pattern.to_string(),
         device: None,
         exclusive_active: false,
+        direct_active_rate: None,
         meter: Arc::new(PeakMeter::new()),
         stream_errors: Arc::new(AtomicU64::new(0)),
     }
@@ -485,7 +493,96 @@ impl<B: AudioBackend> Engine<B> {
             }
         }
         self.block_loops();
+        self.update_direct_mode(now, &mut events);
         events
+    }
+
+    /// Evaluates Smart Direct / Auto-Rate bit-perfect passthrough for every
+    /// connected Exclusive output.
+    ///
+    /// When a `direct_mode` input is the sole active routed source into an
+    /// Exclusive output, at unity gain (0 dB), with both InputFx and OutputFx
+    /// neutral, Faderust automatically matches the DAC sample rate to the
+    /// input's rate (if supported) and engages the zero-resampling bypass path.
+    /// Whenever another routed input becomes active (or gain/FX change), it
+    /// immediately falls back to Mix mode without interrupting playback.
+    fn update_direct_mode(&mut self, now: Instant, events: &mut Vec<EngineEvent>) {
+        self.listen(now);
+        for o in 0..self.outputs.len() {
+            let Some((out_dev, out_fmt)) = self.outputs[o].device.clone() else {
+                self.outputs[o].direct_active_rate = None;
+                continue;
+            };
+            if !self.outputs[o].exclusive_active || self.live_out[o].is_none() {
+                for i in 0..self.inputs.len() {
+                    self.lanes[i][o].direct_bypass.store(false, Relaxed);
+                }
+                self.outputs[o].direct_active_rate = None;
+                continue;
+            }
+
+            let mut active_inputs = Vec::new();
+            for i in 0..self.inputs.len() {
+                let heard = self.heard[i]
+                    .is_some_and(|t| now.duration_since(t) < SIGNAL_HOLD);
+                if heard && self.matrix.effective_gain(i, o) > 0.0 {
+                    active_inputs.push(i);
+                }
+            }
+
+            let direct_candidate = if active_inputs.len() == 1 {
+                let i = active_inputs[0];
+                let unity = (self.matrix.effective_gain(i, o) - 1.0).abs() < 1e-4;
+                let fx_clean = self.fx[i].is_neutral() && self.out_fx[o].is_neutral();
+                if self.config.inputs[i].direct_mode && unity && fx_clean {
+                    self.inputs[i]
+                        .device
+                        .as_ref()
+                        .map(|(_, in_fmt)| (i, in_fmt.sample_rate))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((direct_i, in_rate)) = direct_candidate {
+                let mut current_out_rate = out_fmt.sample_rate;
+                if current_out_rate != in_rate {
+                    let target_fmt = StreamFormat {
+                        sample_rate: in_rate,
+                        channels: out_fmt.channels,
+                    };
+                    if self.backend.supports_exclusive_rate(&out_dev.id, target_fmt) {
+                        self.disconnect_output(o);
+                        if let Ok(ev) = self.try_connect_output_with_rate(
+                            o,
+                            &out_dev,
+                            OutputMode::Exclusive,
+                            Some(in_rate),
+                        ) {
+                            events.push(ev);
+                            current_out_rate = in_rate;
+                        } else {
+                            // Restore previous output stream cleanly on error.
+                            events.extend(self.connect_output(o, out_dev));
+                        }
+                    }
+                }
+                let matched = current_out_rate == in_rate;
+                for i in 0..self.inputs.len() {
+                    self.lanes[i][o]
+                        .direct_bypass
+                        .store(matched && i == direct_i, Relaxed);
+                }
+                self.outputs[o].direct_active_rate = matched.then_some(in_rate);
+            } else {
+                for i in 0..self.inputs.len() {
+                    self.lanes[i][o].direct_bypass.store(false, Relaxed);
+                }
+                self.outputs[o].direct_active_rate = None;
+            }
+        }
     }
 
     /// Silences every pair whose output feeds straight back into the input,
@@ -689,7 +786,13 @@ impl<B: AudioBackend> Engine<B> {
             return false;
         }
         self.stall[o] = (now, dropped);
-        dropped.saturating_sub(before) >= STALL_FRAMES
+        // Scale stall threshold with actual sample rate (1 s of dropped frames)
+        // so 192/384 kHz outputs do not false-trigger at 48_000 frames.
+        let threshold = self.outputs[o]
+            .device
+            .as_ref()
+            .map_or(STALL_FRAMES, |(_, fmt)| fmt.sample_rate as u64);
+        dropped.saturating_sub(before) >= threshold
     }
 
     fn lost(
@@ -764,11 +867,26 @@ impl<B: AudioBackend> Engine<B> {
         device: &DeviceInfo,
         mode: OutputMode,
     ) -> Result<EngineEvent, BackendError> {
-        let format = match self.backend.output_format(&device.id, mode) {
+        self.try_connect_output_with_rate(o, device, mode, None)
+    }
+
+    fn try_connect_output_with_rate(
+        &mut self,
+        o: usize,
+        device: &DeviceInfo,
+        mode: OutputMode,
+        rate_override: Option<u32>,
+    ) -> Result<EngineEvent, BackendError> {
+        let mut format = match self.backend.output_format(&device.id, mode) {
             Ok(f) if f.sample_rate > 0 => f,
             Ok(_) => return Err(BackendError("invalid sample rate".into())),
             Err(e) => return Err(e),
         };
+        if mode == OutputMode::Exclusive {
+            if let Some(rate) = rate_override {
+                format.sample_rate = rate;
+            }
+        }
         let buffer_ms = self.config.outputs[o].buffer_ms;
         let hq_drift = self.config.hq_drift;
 
@@ -784,6 +902,7 @@ impl<B: AudioBackend> Engine<B> {
                         output_rate: format.sample_rate,
                         target_ms: buffer_ms,
                         hq_drift,
+                        quality: self.config.inputs[i].resampler_quality,
                     };
                     let stats = Arc::clone(&self.lanes[i][o]);
                     let (producer, lane) = lane(spec, Arc::clone(&stats));
@@ -858,6 +977,7 @@ impl<B: AudioBackend> Engine<B> {
                             output_rate: out_format.sample_rate,
                             target_ms: self.config.outputs[o].buffer_ms,
                             hq_drift: self.config.hq_drift,
+                            quality: self.config.inputs[i].resampler_quality,
                         },
                         Arc::clone(&stats),
                     );
@@ -1221,6 +1341,8 @@ mod tests {
                 .iter()
                 .map(|d| InputConfig {
                     device: d.to_string(),
+                    resampler_quality: ResamplerQuality::Standard,
+                    direct_mode: false,
                 })
                 .collect(),
             outputs: outputs

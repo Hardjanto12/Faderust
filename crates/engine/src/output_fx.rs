@@ -187,6 +187,14 @@ impl OutputFx {
         self.version.fetch_add(1, Ordering::Release);
     }
 
+    /// Returns true when all output bus effects are off/neutral (eligible for
+    /// bit-perfect Direct passthrough).
+    pub fn is_neutral(&self) -> bool {
+        let s = self.get();
+        let eq_flat = !s.eq_enabled || s.eq.iter().all(|b| b.gain_db.abs() < 1e-3);
+        eq_flat && s.comp_amount <= 0.0 && !s.limiter && s.delay_ms <= 0.0
+    }
+
     pub fn get(&self) -> OutputFxSettings {
         let r = Ordering::Relaxed;
         let f = |a: &AtomicU32| f32::from_bits(a.load(r));

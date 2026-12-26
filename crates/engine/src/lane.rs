@@ -1,6 +1,6 @@
 //! One input feeding one output: ring buffer, resampler and drift control.
 
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use audioadapter_buffers::direct::InterleavedSlice;
@@ -26,6 +26,19 @@ const SINC_OVERSAMPLING: usize = 256;
 /// Below this applied gain a muted lane counts as silent.
 const SILENT_GAIN: f32 = 1e-5;
 
+/// Per-lane resampler quality profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResamplerQuality {
+    /// Low-latency polynomial resampler even across sample-rate changes
+    /// (ideal for Game inputs mixed into a 192/384 kHz DAC).
+    Fast,
+    /// Polynomial for same-rate drift, 256-tap Sinc for rate changes.
+    #[default]
+    Standard,
+    /// Full 256-tap Sinc everywhere (flat to 20 kHz even under drift).
+    HqSinc,
+}
+
 /// Counters for one lane, readable from any thread.
 #[derive(Debug, Default)]
 pub struct LaneStats {
@@ -37,6 +50,9 @@ pub struct LaneStats {
     pub dropped_frames: AtomicU64,
     /// Output chunks filled with silence because the buffer ran empty.
     pub underruns: AtomicU64,
+    /// When true (and input/output rates match at unity gain), bypasses the
+    /// resampler completely for bit-perfect passthrough.
+    pub direct_bypass: AtomicBool,
 }
 
 /// Lane parameters fixed when the topology is built.
@@ -46,9 +62,10 @@ pub struct LaneSpec {
     pub output_rate: u32,
     /// Ring buffer fill the drift control aims for, in milliseconds.
     pub target_ms: u32,
-    /// Use full 256-tap Sinc resampling even for same-rate drift correction
-    /// (eliminates the ~-1.4 dB roll-off at 18 kHz at higher CPU cost).
+    /// Legacy global HQ drift toggle (promotes `Standard` to `HqSinc`).
     pub hq_drift: bool,
+    /// Per-lane resampler quality profile.
+    pub quality: ResamplerQuality,
 }
 
 /// Creates both ends of a lane. The producer goes to the input callback,
@@ -67,6 +84,7 @@ pub fn lane(spec: LaneSpec, stats: Arc<LaneStats>) -> (Producer<f32>, Lane) {
         consumer,
         resampler,
         controller: DriftController::new(target_frames, spec.input_rate),
+        same_rate: spec.input_rate == spec.output_rate,
         target_frames,
         chunk_dt_s: CHUNK_FRAMES as f64 / spec.output_rate as f64,
         gain_alpha: 1.0 - (-1.0 / (GAIN_SMOOTHING_S * spec.output_rate as f32)).exp(),
@@ -81,16 +99,20 @@ pub fn lane(spec: LaneSpec, stats: Arc<LaneStats>) -> (Producer<f32>, Lane) {
     (producer, lane)
 }
 
-/// The resampler of a lane: a cheap polynomial where only drift is
-/// corrected (unless `hq_drift` is enabled), a long sinc filter where the rate
-/// really changes or HQ drift is requested.
+/// The resampler of a lane: selected per [`ResamplerQuality`].
 fn make_resampler(spec: &LaneSpec) -> Async<f32> {
     let ratio = spec.output_rate as f64 / spec.input_rate as f64;
     let max_rel = 1.0 + 2.0 * MAX_CORRECTION;
-    if spec.input_rate == spec.output_rate && !spec.hq_drift {
-        // Only drift to correct: a polynomial costs a quarter of the sinc.
-        // Under drift it dulls the top octave a little (about -1.4 dB at
-        // 18 kHz with the septic), which a sinc avoids when `hq_drift` is on.
+    let effective = match spec.quality {
+        ResamplerQuality::Standard if spec.hq_drift => ResamplerQuality::HqSinc,
+        q => q,
+    };
+    let use_poly = match effective {
+        ResamplerQuality::Fast => true,
+        ResamplerQuality::Standard => spec.input_rate == spec.output_rate,
+        ResamplerQuality::HqSinc => false,
+    };
+    if use_poly {
         Async::new_poly(
             ratio,
             max_rel,
@@ -100,7 +122,7 @@ fn make_resampler(spec: &LaneSpec) -> Async<f32> {
             FixedAsync::Output,
         )
     } else {
-        // Real rate conversion (e.g. 44.1 -> 48 kHz) or HQ drift correction
+        // Real rate conversion (e.g. 44.1 -> 48 kHz) or HQ Sinc mode
         // uses a 256-tap Sinc filter to keep the top octave flat to 20 kHz.
         let params = SincInterpolationParameters::new(SINC_TAPS, WindowFunction::Blackman2)
             .oversampling_factor(SINC_OVERSAMPLING)
@@ -123,6 +145,7 @@ pub struct Lane {
     consumer: Consumer<f32>,
     resampler: Async<f32>,
     controller: DriftController,
+    same_rate: bool,
     target_frames: usize,
     chunk_dt_s: f64,
     gain_alpha: f32,
@@ -144,6 +167,12 @@ impl Lane {
             self.gain = 0.0;
             return self.idle();
         }
+        if self.same_rate
+            && self.stats.direct_bypass.load(Relaxed)
+            && (target_gain - 1.0).abs() < 1e-4
+        {
+            return self.render_direct_bypass(out);
+        }
         let frames = out.len() / BUS_CHANNELS;
         let mut done = 0;
         while done < frames {
@@ -164,6 +193,47 @@ impl Lane {
             }
             self.out_pos += n;
             done += n;
+        }
+    }
+
+    /// Bit-perfect passthrough: copies samples straight from the ring buffer
+    /// into `out` without invoking the resampler or gain scaling.
+    fn render_direct_bypass(&mut self, out: &mut [f32]) {
+        self.gain = 1.0;
+        self.out_pos = self.out_len;
+        self.stats.correction_ppm.store(0, Relaxed);
+
+        let frames = out.len() / BUS_CHANNELS;
+        let mut fill = self.consumer.slots() / BUS_CHANNELS;
+        if fill > self.target_frames * BACKLOG_TARGETS {
+            self.trim_to_target(fill);
+            fill = self.target_frames;
+        }
+        self.stats.fill_frames.store(fill as u64, Relaxed);
+
+        if !self.primed {
+            if fill < self.target_frames {
+                return;
+            }
+            self.primed = true;
+        }
+
+        if fill < frames {
+            self.primed = false;
+            self.stats.underruns.fetch_add(1, Relaxed);
+            return;
+        }
+
+        let samples = frames * BUS_CHANNELS;
+        if let Ok(chunk) = self.consumer.read_chunk(samples) {
+            let (a, b) = chunk.as_slices();
+            for (d, &s) in out[..a.len()].iter_mut().zip(a) {
+                *d += s;
+            }
+            for (d, &s) in out[a.len()..samples].iter_mut().zip(b) {
+                *d += s;
+            }
+            chunk.commit_all();
         }
     }
 
@@ -279,6 +349,7 @@ mod tests {
             output_rate: RATE,
             target_ms: 20,
             hq_drift: false,
+            quality: ResamplerQuality::Standard,
         };
         let (producer, lane) = lane(spec, Arc::clone(&stats));
         (producer, lane, stats)
@@ -351,6 +422,51 @@ mod tests {
         assert!(lane.consumer.slots() / BUS_CHANNELS <= 960);
     }
 
+    #[test]
+    fn bit_perfect_direct_bypass_is_bit_identical() {
+        let stats = Arc::new(LaneStats::default());
+        stats.direct_bypass.store(true, Relaxed);
+        let spec = LaneSpec {
+            input_rate: 192_000,
+            output_rate: 192_000,
+            target_ms: 10,
+            hq_drift: false,
+            quality: ResamplerQuality::HqSinc,
+        };
+        let (mut producer, mut lane) = lane(spec, Arc::clone(&stats));
+        let prime_frames = 1920; // 10 ms @ 192 kHz
+        let mut expected = Vec::with_capacity(prime_frames * BUS_CHANNELS);
+        for i in 0..prime_frames * BUS_CHANNELS {
+            let v = ((i as f32 * 0.0137).sin()) * 0.75;
+            expected.push(v);
+            producer.push(v).unwrap();
+        }
+        let mut out = vec![0.0f32; 256 * BUS_CHANNELS];
+        lane.render_add(&mut out, 1.0);
+        assert_eq!(&out[..], &expected[..out.len()]);
+        assert_eq!(stats.correction_ppm.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn fast_resampler_upsamples_48k_to_384k() {
+        let spec = LaneSpec {
+            input_rate: 48_000,
+            output_rate: 384_000,
+            target_ms: 10,
+            hq_drift: false,
+            quality: ResamplerQuality::Fast,
+        };
+        let mut rs = make_resampler(&spec);
+        let need = rs.input_frames_next();
+        let inb = vec![0.25f32; need * BUS_CHANNELS];
+        let mut outb = vec![0.0f32; rs.output_frames_max() * BUS_CHANNELS];
+        let input = InterleavedSlice::new(&inb, BUS_CHANNELS, need).unwrap();
+        let frames = outb.len() / BUS_CHANNELS;
+        let mut output = InterleavedSlice::new_mut(&mut outb, BUS_CHANNELS, frames).unwrap();
+        let (_, produced) = rs.process_into_buffer(&input, &mut output, None).unwrap();
+        assert!(produced > 0);
+    }
+
     /// Gain and residual of a sine of `freq` Hz converted from `rin` to `rout`
     /// by the lane's resampler alone (no drift control).
     fn convert_sine(rin: f64, rout: f64, freq: f64, hq_drift: bool) -> (f64, f64) {
@@ -359,6 +475,7 @@ mod tests {
             output_rate: rout as u32,
             target_ms: 50,
             hq_drift,
+            quality: ResamplerQuality::Standard,
         };
         let mut rs = make_resampler(&spec);
         let two_pi = 2.0 * std::f64::consts::PI;

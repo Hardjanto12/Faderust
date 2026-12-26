@@ -147,11 +147,12 @@ pub trait SystemAudio: Send + Sync {
 }
 
 /// Which of Faderust's own USB cables a device name belongs to: the bracketed
-/// product name ("faderust cable", "faderust cable 2" …), lowercase. The
-/// playback and the recording side of one cable give the same value.
+/// product name ("faderust cable", "faderust game", "faderust music" …),
+/// lowercase. The playback and the recording side of one cable give the same
+/// value.
 pub fn own_cable(name: &str) -> Option<String> {
     let n = name.to_lowercase();
-    let start = n.rfind("(faderust cable")?;
+    let start = n.rfind("(faderust ")?;
     let end = n[start..].find(')')? + start;
     Some(n[start + 1..end].to_string())
 }
@@ -160,7 +161,7 @@ pub fn own_cable(name: &str) -> Option<String> {
 pub fn own_cable_tag(name: &str) -> Option<&str> {
     // ASCII-only search, so the byte index fits the original text.
     let bytes = name.as_bytes();
-    let pat = b"(faderust cable";
+    let pat = b"(faderust ";
     let start = (0..bytes.len().checked_sub(pat.len())? + 1)
         .rev()
         .find(|&i| bytes[i..i + pat.len()].eq_ignore_ascii_case(pat))?;
@@ -268,6 +269,16 @@ mod tests {
         assert!(is_virtual_cable("Lautsprecher (Faderust Cable)"));
         assert!(is_virtual_cable("Microphone (Faderust Cable)"));
         assert!(is_virtual_cable("Speakers (Faderust Cable 3)"));
+        assert!(is_virtual_cable("Speakers (Faderust Music)"));
+        assert!(is_virtual_cable("Microphone (Faderust Game)"));
+        assert_eq!(
+            own_cable("Speakers (Faderust Music)").as_deref(),
+            Some("faderust music")
+        );
+        assert_eq!(
+            own_cable_tag("Microphone (Faderust Game)"),
+            Some("Faderust Game")
+        );
         assert!(!is_virtual_cable("Lautsprecher (USB Sound Card)"));
         assert!(!is_virtual_cable("Kopfhörer (Cable Guy Headset)"));
     }

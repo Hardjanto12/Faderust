@@ -396,6 +396,7 @@ mod tests {
                 output_rate: out_rate,
                 target_ms,
                 hq_drift: false,
+                quality: crate::lane::ResamplerQuality::Standard,
             },
             Arc::clone(&stats),
         );
@@ -594,6 +595,7 @@ mod tests {
             output_rate: 48_000,
             target_ms: 10,
             hq_drift: false,
+            quality: crate::lane::ResamplerQuality::Standard,
         };
         let stats = Arc::new(LaneStats::default());
         let (_p1, l1) = lane(spec, Arc::clone(&stats));

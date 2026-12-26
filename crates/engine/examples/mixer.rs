@@ -120,7 +120,11 @@ fn run(args: Args) -> Result<(), String> {
         inputs: args
             .inputs
             .iter()
-            .map(|d| InputConfig { device: d.clone() })
+            .map(|d| InputConfig {
+                device: d.clone(),
+                resampler_quality: faderust_engine::ResamplerQuality::Standard,
+                direct_mode: false,
+            })
             .collect(),
         outputs: args
             .outputs

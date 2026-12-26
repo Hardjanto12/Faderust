@@ -1,8 +1,9 @@
 //! USB/IP server for the virtual cable. Windows' usbip client attaches to it
-//! (`usbip attach -r 127.0.0.1 -b <busid>`) and sees a USB sound card.
+//! (`usbip attach -r 127.0.0.1 -b <busid>`) and sees a UAC2 High-Speed USB
+//! sound card (32-bit PCM, 44.1 kHz – 384 kHz).
 //!
-//! Isochronous URBs are answered at the pace of real USB frames (1 ms each),
-//! so the host's audio clock runs at the nominal rate.
+//! Isochronous URBs are answered at the pace of real USB 2.0 microframes
+//! (125 µs each), so the host's audio clock runs at the nominal rate.
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -13,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::device::{self, Control, State, EP_PLAY, PACKET_BYTES};
+use crate::device::{
+    self, CableSpec, Control, State, EP_PLAY, FRAME_BYTES, MAX_PACKET, MICROFRAMES_PER_SEC,
+};
 use crate::ring::Ring;
 use crate::wire::{self, Command, IsoPacket, Request, RetSubmit};
 
@@ -42,15 +45,18 @@ pub fn busid(cable: usize) -> String {
 
 /// One virtual cable: what is played into it comes out of its recording side.
 pub struct Cable {
+    pub spec: CableSpec,
     pub ring: Arc<Ring>,
     /// The attached host's connection, so that stopping can end it.
     active: Mutex<Option<TcpStream>>,
 }
 
 impl Cable {
-    fn new() -> Self {
+    fn new(spec: CableSpec) -> Self {
+        let ring = Arc::new(Ring::with_buffer_ms(spec.target_buf_ms, spec.max_buf_ms));
         Self {
-            ring: Arc::new(Ring::new()),
+            spec,
+            ring,
             active: Mutex::new(None),
         }
     }
@@ -69,8 +75,8 @@ pub struct Server {
     stop: Arc<AtomicBool>,
 }
 
-/// Stops a running [`Server`] from another thread, and tells which of its
-/// cables a host is attached to.
+/// Stops a running [`Server`] from another thread, and reports which cables
+/// are attached and what sample rate Windows selected on each.
 #[derive(Clone)]
 pub struct Stopper {
     stop: Arc<AtomicBool>,
@@ -82,6 +88,11 @@ impl Stopper {
     /// Whether a host (Windows) is attached to cable `cable` right now.
     pub fn attached(&self, cable: usize) -> bool {
         self.cables.get(cable).is_some_and(|c| c.attached())
+    }
+
+    /// Active UAC2 sample rate (Hz) of cable `cable`.
+    pub fn active_rate(&self, cable: usize) -> Option<u32> {
+        self.cables.get(cable).map(|c| c.ring.sample_rate())
     }
 
     pub fn stop(&self) {
@@ -102,16 +113,26 @@ impl Stopper {
 }
 
 impl Server {
-    /// A server with one cable.
+    /// A server with one legacy cable.
     pub fn bind(port: u16) -> io::Result<Self> {
         Self::bind_cables(port, 1)
     }
 
-    /// A server with `count` cables (1 to [`device::MAX_CABLES`]).
+    /// A server with `count` legacy cables (1 to [`device::MAX_CABLES`]).
     pub fn bind_cables(port: u16, count: usize) -> io::Result<Self> {
         let count = count.clamp(1, device::MAX_CABLES);
+        let specs = (0..count).map(CableSpec::legacy).collect();
+        Self::bind_specs(port, specs)
+    }
+
+    /// A server with custom [`CableSpec`] entries (1 to [`device::MAX_CABLES`]).
+    pub fn bind_specs(port: u16, mut specs: Vec<CableSpec>) -> io::Result<Self> {
+        if specs.is_empty() {
+            specs.push(CableSpec::legacy(0));
+        }
+        specs.truncate(device::MAX_CABLES);
         Ok(Self {
-            cables: (0..count).map(|_| Arc::new(Cable::new())).collect(),
+            cables: specs.into_iter().map(|s| Arc::new(Cable::new(s))).collect(),
             // Local only: nobody else on the network may attach.
             listener: TcpListener::bind(("127.0.0.1", port))?,
             stop: Arc::new(AtomicBool::new(false)),
@@ -208,20 +229,17 @@ fn serve(mut stream: TcpStream, cables: &[Arc<Cable>], stop: &AtomicBool) -> io:
             if stop.load(Ordering::SeqCst) {
                 let _ = stream.shutdown(Shutdown::Both);
             }
-            let result = run_urbs(stream, &cable.ring, index);
+            let result = run_urbs(stream, &cable.ring, cable.spec.clone());
             *cable.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
             result
         }
     }
 }
 
-fn run_urbs(stream: TcpStream, ring: &Arc<Ring>, cable: usize) -> io::Result<()> {
+fn run_urbs(stream: TcpStream, ring: &Arc<Ring>, spec: CableSpec) -> io::Result<()> {
     let shared = Arc::new(Shared {
         writer: Mutex::new(stream.try_clone()?),
-        state: Mutex::new(State {
-            cable,
-            ..State::default()
-        }),
+        state: Mutex::new(State::new(spec)),
         pending: Mutex::new(HashSet::new()),
         ring: ring.clone(),
     });
@@ -246,7 +264,7 @@ fn run_urbs(stream: TcpStream, ring: &Arc<Ring>, cable: usize) -> io::Result<()>
                 start_frame,
             }) => {
                 let sent = if endpoint == 0 {
-                    control(&shared, seq, input, setup, buffer_len)
+                    control(&shared, seq, input, setup, &data, buffer_len)
                 } else {
                     // The first few only: there are hundreds per second.
                     if SHOWN.fetch_add(1, Ordering::Relaxed) < 10 {
@@ -311,16 +329,23 @@ fn control(
     seq: u32,
     input: bool,
     setup: [u8; 8],
+    data: &[u8],
     buffer_len: u32,
 ) -> io::Result<()> {
-    let outcome = shared
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .control(setup);
+    let (outcome, new_rate) = {
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = st.sample_rate;
+        let out = st.control(setup, data);
+        let changed = (st.sample_rate != prev).then_some(st.sample_rate);
+        (out, changed)
+    };
+    if let Some(rate) = new_rate {
+        shared.ring.set_sample_rate(rate);
+        log(|| format!("UAC2 clock set to {rate} Hz"));
+    }
     log(|| {
         format!(
-            "control {:02x} {:02x} value {:#06x} index {} length {} -> {}",
+            "control {:02x} {:02x} value {:#06x} index {:#06x} length {} -> {}",
             setup[0],
             setup[1],
             u16::from_le_bytes([setup[2], setup[3]]),
@@ -362,60 +387,77 @@ fn control(
     shared.send(&reply)
 }
 
-/// Completes the URBs of one endpoint, each when its frames are over.
+/// Completes the URBs of one endpoint, paced at USB 2.0 High-Speed 125 µs
+/// microframes, with fractional-sample Bresenham pacing for 44.1 kHz multiples.
 fn spawn_pacer(name: &str, shared: Arc<Shared>, jobs: Receiver<IsoJob>) -> thread::JoinHandle<()> {
-    // Named, so the CPU log of the debug mode can say which thread is busy.
     thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-        // The moment up to which this endpoint's frames are already spoken for.
-        let mut clock: Option<Instant> = None;
-        let (mut urbs, mut packets, mut late_ms) = (0u32, 0u32, 0u128);
-        let mut report = Instant::now();
-        for job in jobs {
-            urbs += 1;
-            packets += job.iso.len() as u32;
-            if urbs == 1 {
-                log(|| {
-                    format!(
-                        "first URB on endpoint {}: {} packets of {:?} bytes, start frame {}",
-                        job.endpoint,
-                        job.iso.len(),
-                        job.iso.first().map(|p| p.length),
-                        job.start_frame
-                    )
-                });
+            let mut clock: Option<Instant> = None;
+            let mut frac_accum: u32 = 0;
+            let (mut urbs, mut packets, mut late_ms) = (0u32, 0u32, 0u128);
+            let mut report = Instant::now();
+            for job in jobs {
+                urbs += 1;
+                packets += job.iso.len() as u32;
+                if urbs == 1 {
+                    log(|| {
+                        format!(
+                            "first URB on endpoint {}: {} packets of {:?} bytes, start frame {}",
+                            job.endpoint,
+                            job.iso.len(),
+                            job.iso.first().map(|p| p.length),
+                            job.start_frame
+                        )
+                    });
+                }
+                // High-Speed UAC2: each ISO packet corresponds to 1 microframe (125 µs).
+                let microframes = job.iso.len().max(1) as u64;
+                let now = Instant::now();
+                let start = clock
+                    .filter(|&c| now.duration_since(c.min(now)) < Duration::from_millis(50))
+                    .unwrap_or(now);
+                let due = start + Duration::from_micros(microframes * 125);
+                clock = Some(due);
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    thread::sleep(wait);
+                } else {
+                    late_ms += Instant::now().duration_since(due).as_millis();
+                }
+                if report.elapsed() >= Duration::from_secs(1) {
+                    log(|| {
+                        format!(
+                            "endpoint {}: {urbs} URBs, {packets} packets, {late_ms} ms late in the last second",
+                            job.endpoint
+                        )
+                    });
+                    (urbs, packets, late_ms) = (0, 0, 0);
+                    report = Instant::now();
+                }
+                if complete(&shared, job, &mut frac_accum).is_err() {
+                    return;
+                }
             }
-            let frames = job.iso.len().max(1) as u64;
-            let now = Instant::now();
-            // Keep to one absolute schedule so that late wake-ups are made up
-            // for; only a long stall (the host paused) starts a new one.
-            let start = clock
-                .filter(|&c| now.duration_since(c.min(now)) < Duration::from_millis(50))
-                .unwrap_or(now);
-            let due = start + Duration::from_millis(frames);
-            clock = Some(due);
-            if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                thread::sleep(wait);
-            } else {
-                late_ms += Instant::now().duration_since(due).as_millis();
-            }
-            if report.elapsed() >= Duration::from_secs(1) {
-                log(|| {
-                    format!("endpoint {}: {urbs} URBs, {packets} packets, {late_ms} ms late in the last second", job.endpoint)
-                });
-                (urbs, packets, late_ms) = (0, 0, 0);
-                report = Instant::now();
-            }
-            if complete(&shared, job).is_err() {
-                return;
-            }
-        }
-    })
-    .expect("spawn pacer thread")
+        })
+        .expect("spawn pacer thread")
 }
 
-fn complete(shared: &Shared, job: IsoJob) -> io::Result<()> {
+/// Exact number of stereo frames to emit in the next 125 µs microframe for
+/// `rate` Hz (handles both 48 kHz multiples and fractional 44.1 kHz multiples).
+fn next_microframe_bytes(rate: u32, frac_accum: &mut u32) -> usize {
+    let base_frames = rate / MICROFRAMES_PER_SEC;
+    let rem = rate % MICROFRAMES_PER_SEC;
+    *frac_accum += rem;
+    let extra = if *frac_accum >= MICROFRAMES_PER_SEC {
+        *frac_accum -= MICROFRAMES_PER_SEC;
+        1
+    } else {
+        0
+    };
+    ((base_frames + extra) as usize * FRAME_BYTES).min(MAX_PACKET as usize)
+}
+
+fn complete(shared: &Shared, job: IsoJob, frac_accum: &mut u32) -> io::Result<()> {
     // Unlinked while waiting: the host already got its answer.
     if !shared
         .pending
@@ -425,16 +467,17 @@ fn complete(shared: &Shared, job: IsoJob) -> io::Result<()> {
     {
         return Ok(());
     }
-    let (playing, recording) = {
+    let (playing, recording, rate) = {
         let s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        (s.playing(), s.recording())
+        (s.playing(), s.recording(), s.sample_rate)
     };
     let mut iso = job.iso;
     let mut out = Vec::new();
     if job.input {
-        // Microphone: one packet of the wire per frame.
+        // Microphone: one microframe packet of the wire per ISO packet.
         for p in &mut iso {
-            let len = (p.length as usize).min(PACKET_BYTES);
+            let target = next_microframe_bytes(rate, frac_accum);
+            let len = (p.length as usize).min(target);
             let mut chunk = vec![0u8; len];
             if recording {
                 shared.ring.read(&mut chunk);
@@ -478,7 +521,7 @@ fn complete(shared: &Shared, job: IsoJob) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::EP_REC;
+    use crate::device::{EP_REC, PACKET_BYTES};
     use std::io::Read;
 
     fn cmd_submit(
@@ -583,7 +626,7 @@ mod tests {
             assert_eq!(status(&h), 0, "request {seq}");
         }
 
-        // Play 2 ms of a recognisable signal, then record 4 ms.
+        // Play 2 microframes of a recognisable signal, then record 4 microframes.
         let signal: Vec<u8> = (0..2 * PACKET_BYTES).map(|i| (i % 251) as u8 + 1).collect();
         s.write_all(&cmd_submit(
             5,
@@ -616,17 +659,14 @@ mod tests {
         let mut audio = vec![0u8; actual];
         s.read_exact(&mut audio).unwrap();
         assert_eq!(&audio[..signal.len()], &signal[..]);
-        // Beyond what was played there is silence.
         assert!(audio[signal.len()..].iter().all(|&b| b == 0));
     }
 
     #[test]
     fn recording_keeps_packet_offsets_and_start_frame() {
-        const ASKED: usize = PACKET_BYTES + crate::device::FRAME_BYTES;
+        const ASKED: usize = PACKET_BYTES + FRAME_BYTES;
         let server = start();
         let mut s = connect(&server);
-        // The host asks for one sample more per packet than the cable gives:
-        // the descriptors must keep the host's offsets, the data is packed.
         let mut submit = cmd_submit(1, true, EP_REC, [0; 8], 2 * ASKED as u32, 2);
         submit[28..32].copy_from_slice(&1234u32.to_be_bytes());
         s.write_all(&submit).unwrap();
@@ -645,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn iso_urbs_are_paced_like_usb_frames() {
+    fn iso_urbs_are_paced_like_usb_microframes() {
         let server = start();
         let mut s = connect(&server);
         s.write_all(&cmd_submit(
@@ -660,20 +700,20 @@ mod tests {
         let _ = read_reply_header(&mut s);
 
         let started = Instant::now();
-        let data = vec![0u8; 20 * PACKET_BYTES];
+        // 160 microframes = 20 ms.
+        let data = vec![0u8; 160 * PACKET_BYTES];
         s.write_all(&cmd_submit(
             2,
             false,
             EP_PLAY,
             [0; 8],
             data.len() as u32,
-            20,
+            160,
         ))
         .unwrap();
         s.write_all(&data).unwrap();
-        s.write_all(&iso_descs(20, PACKET_BYTES as u32)).unwrap();
+        s.write_all(&iso_descs(160, PACKET_BYTES as u32)).unwrap();
         let _ = read_reply_header(&mut s);
-        // 20 frames take 20 ms.
         assert!(
             started.elapsed() >= Duration::from_millis(19),
             "answered too early"
@@ -681,21 +721,31 @@ mod tests {
     }
 
     #[test]
+    fn fractional_44100_pacing_averages_exact_rate() {
+        let mut accum = 0;
+        let total_bytes: usize = (0..MICROFRAMES_PER_SEC)
+            .map(|_| next_microframe_bytes(44_100, &mut accum))
+            .sum();
+        assert_eq!(total_bytes, 44_100 * FRAME_BYTES);
+    }
+
+    #[test]
     fn unlinked_urb_is_not_answered_twice() {
         let server = start();
         let mut s = connect(&server);
-        let data = vec![0u8; 50 * PACKET_BYTES];
+        // 400 microframes = 50 ms.
+        let data = vec![0u8; 400 * PACKET_BYTES];
         s.write_all(&cmd_submit(
             2,
             false,
             EP_PLAY,
             [0; 8],
             data.len() as u32,
-            50,
+            400,
         ))
         .unwrap();
         s.write_all(&data).unwrap();
-        s.write_all(&iso_descs(50, PACKET_BYTES as u32)).unwrap();
+        s.write_all(&iso_descs(400, PACKET_BYTES as u32)).unwrap();
         let mut unlink = Vec::new();
         unlink.extend(wire::CMD_UNLINK.to_be_bytes());
         unlink.extend(3u32.to_be_bytes());
@@ -725,11 +775,9 @@ mod tests {
         let runner = server.clone();
         let done = thread::spawn(move || runner.run());
         let mut s = connect(&server);
-        // A failure should show as an error, not as a test that never ends.
         s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
         stopper.stop();
-        // The host's connection is closed and run() returns.
         let mut byte = [0u8; 1];
         assert!(matches!(s.read(&mut byte), Ok(0) | Err(_)));
         assert!(done.join().unwrap().is_ok());
@@ -758,7 +806,6 @@ mod tests {
             s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         }
         assert!(!Arc::ptr_eq(&server.ring(0), &server.ring(1)));
-        // The second host is registered a moment after its reply.
         for _ in 0..200 {
             if stopper.attached(0) && stopper.attached(1) {
                 break;

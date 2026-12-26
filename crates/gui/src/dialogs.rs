@@ -2970,59 +2970,121 @@ fn settings(app: &App) -> Element<'_, Message> {
                     true,
                 ));
             } else {
-                let count = u.count.clamp(1, 4) as u8;
-                col = col
-                    .push(
-                        check(u.running)
-                            .label(tr("Faderust Kabel verwenden"))
-                            .on_toggle(|v| edit(Edit::UsbEnable(v))),
-                    )
-                    .push(
-                        row![
-                            text("Anzahl Kabel").size(13).color(text_color()),
-                            pick_list([1u8, 2, 3, 4], Some(count), |n| edit(Edit::UsbCount(n))),
-                            space().width(Length::Fill),
-                            btn(
-                                if app.usb_busy {
-                                    "Arbeite …"
-                                } else {
-                                    "Reparieren"
-                                },
-                                edit(Edit::UsbRepair),
-                                false
-                            ),
-                            btn("Entfernen", edit(Edit::UsbRemove), false),
-                        ]
-                        .spacing(12)
-                        .align_y(Vertical::Center),
-                    );
-                if u.running {
-                    col = col.push(
-                        text(
-                            u.attached
-                                .iter()
-                                .enumerate()
-                                .map(|(i, on)| {
-                                    format!(
-                                        "Faderust Kabel{}: {}",
-                                        if i == 0 {
-                                            String::new()
-                                        } else {
-                                            format!(" {}", i + 1)
-                                        },
-                                        if *on {
-                                            "verbunden"
-                                        } else {
-                                            "verbinde mit Windows …"
-                                        }
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        )
-                        .size(12)
-                        .color(muted_color()),
-                    );
+                let cables = draft.resolved_cables();
+                let profiles = [
+                    faderust_core::config::CableProfile::LowLatency,
+                    faderust_core::config::CableProfile::Balanced,
+                    faderust_core::config::CableProfile::HiRes,
+                    faderust_core::config::CableProfile::Custom,
+                ];
+                let resamplers = [
+                    faderust_core::config::ResamplerQuality::Fast,
+                    faderust_core::config::ResamplerQuality::Standard,
+                    faderust_core::config::ResamplerQuality::HqSinc,
+                ];
+                let top_row = row![
+                    check(u.running)
+                        .label(tr("Faderust Kabel verwenden"))
+                        .on_toggle(|v| edit(Edit::UsbEnable(v))),
+                    space().width(Length::Fill),
+                    btn(
+                        if app.usb_busy {
+                            "Arbeite …"
+                        } else {
+                            "Reparieren"
+                        },
+                        edit(Edit::UsbRepair),
+                        false,
+                    ),
+                    btn("Entfernen", edit(Edit::UsbRemove), false),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center);
+                col = col.push(top_row);
+
+                let mut action_row = row![
+                    btn(
+                        if app.usb_busy { "Applying …" } else { "Apply Cables" },
+                        edit(Edit::CableApply),
+                        true,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center);
+                if cables.len() < 8 {
+                    action_row = action_row.push(btn("+ Cable", edit(Edit::CableAdd), false));
+                }
+                col = col.push(action_row);
+
+                col = col.push(hint(
+                    "UAC2 High-Speed (32-bit, 44.1–384 kHz). Rename cables freely (prefixed with 'Faderust '); click 'Apply Cables' to re-attach with new names or buffer profiles.",
+                ));
+
+                for (i, cable) in cables.iter().enumerate() {
+                    let attached = u.attached.get(i).copied().unwrap_or(false);
+                    let rate = u.rates.get(i).copied().unwrap_or(48_000);
+                    let rate_label = if rate % 1000 == 0 {
+                        format!("{} kHz", rate / 1000)
+                    } else {
+                        format!("{:.1} kHz", rate as f32 / 1000.0)
+                    };
+                    let status_text = if !u.running {
+                        "off".to_string()
+                    } else if attached {
+                        format!("● {rate_label}")
+                    } else {
+                        "connecting …".to_string()
+                    };
+
+                    let mut name_row = row![
+                        text_input("Faderust Cable", &cable.name)
+                            .on_input(move |s| edit(Edit::CableName(i, s)))
+                            .width(Length::Fill),
+                        text(status_text)
+                            .size(12)
+                            .color(if attached { accent() } else { muted_color() }),
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center);
+                    if cables.len() > 1 {
+                        name_row = name_row.push(btn("×", edit(Edit::CableRemove(i)), false));
+                    }
+
+                    let profile_row = row![
+                        pick_list(profiles, Some(cable.profile), move |p| {
+                            edit(Edit::CableProfile(i, p))
+                        })
+                        .width(Length::Fill),
+                        check(cable.direct_mode)
+                            .label("Direct / Auto-Rate")
+                            .on_toggle(move |v| edit(Edit::CableDirect(i, v))),
+                    ]
+                    .spacing(10)
+                    .align_y(Vertical::Center);
+
+                    let mut item = column![name_row, profile_row].spacing(6);
+
+                    if cable.profile == faderust_core::config::CableProfile::Custom {
+                        let buf = cable.buffer_ms.unwrap_or(10);
+                        let res = cable
+                            .resampler
+                            .unwrap_or(faderust_core::config::ResamplerQuality::Standard);
+                        item = item.push(
+                            row![
+                                text("Buffer (ms):").size(12).color(muted_color()),
+                                pick_list([4u16, 8, 10, 15, 20, 30, 40], Some(buf), move |ms| {
+                                    edit(Edit::CableBufferMs(i, ms))
+                                }),
+                                text("Resampler:").size(12).color(muted_color()),
+                                pick_list(resamplers, Some(res), move |q| {
+                                    edit(Edit::CableResampler(i, q))
+                                }),
+                            ]
+                            .spacing(8)
+                            .align_y(Vertical::Center),
+                        );
+                    }
+                    col = col.push(item);
                 }
             }
             col.into()

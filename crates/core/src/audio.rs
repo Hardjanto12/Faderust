@@ -136,6 +136,9 @@ pub struct UiDevice {
     /// Outputs only: currently running in WASAPI Exclusive Mode.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub exclusive_active: bool,
+    /// Outputs only: active bit-perfect Direct sample rate (Hz) when Smart Direct is engaged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_active_rate: Option<u32>,
     /// Inputs only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fx: Option<Fx>,
@@ -219,12 +222,22 @@ fn build(config: &Config, skip: Option<&str>) -> Option<Engine<CpalBackend>> {
         inputs: config
             .inputs
             .iter()
-            .map(|i| InputConfig {
-                device: if skipped(&i.device, skip) {
-                    format!("{}#aus", i.device)
-                } else {
-                    i.device.clone()
-                },
+            .map(|i| {
+                let cable = config.cable_for_device(&i.device);
+                let resampler_quality = cable
+                    .as_ref()
+                    .map(|c| c.effective_resampler().into())
+                    .unwrap_or(faderust_engine::ResamplerQuality::Standard);
+                let direct_mode = cable.as_ref().is_some_and(|c| c.direct_mode);
+                InputConfig {
+                    device: if skipped(&i.device, skip) {
+                        format!("{}#aus", i.device)
+                    } else {
+                        i.device.clone()
+                    },
+                    resampler_quality,
+                    direct_mode,
+                }
             })
             .collect(),
         outputs: config
@@ -1711,6 +1724,7 @@ fn device(
         released: false,
         exclusive: false,
         exclusive_active: false,
+        direct_active_rate: None,
         fx: None,
         duck: None,
         master: None,
@@ -1769,6 +1783,9 @@ fn snapshot(
                 exclusive_active: engine
                     .and_then(|e| e.outputs().get(o))
                     .is_some_and(|s| s.exclusive_active),
+                direct_active_rate: engine
+                    .and_then(|e| e.outputs().get(o))
+                    .and_then(|s| s.direct_active_rate),
                 master: Some(c.master),
                 out_fx: Some(c.fx),
                 recording: rec.is_some_and(|r| r.is_recording()),
@@ -1835,6 +1852,7 @@ mod tests {
             released: false,
             exclusive: false,
             exclusive_active: false,
+            direct_active_rate: None,
             fx: None,
             duck: None,
             master: None,

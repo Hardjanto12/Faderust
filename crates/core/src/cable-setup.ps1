@@ -1,4 +1,4 @@
-# Installs usbip-win2 (BSD-2-Clause, signed by Microsoft) and registers the
+﻿# Installs usbip-win2 (BSD-2-Clause, signed by Microsoft) and registers the
 # scheduled tasks that attach Faderust's USB cables, or removes both again.
 # Started elevated by Faderust; the arguments are the user to run the tasks as,
 # the number of cables (one task and one bus id, 1-1, 1-2, …, each) and the
@@ -28,7 +28,7 @@ function Hide-Entry {
 try {
     $usbip = Join-Path $env:ProgramFiles 'USBip\usbip.exe'
     if ($Action -eq 'remove' -or $Action -eq 'repair') {
-        for ($i = 1; $i -le 4; $i++) {
+        for ($i = 1; $i -le 8; $i++) {
             $name = if ($i -eq 1) { 'Faderust Cable' } else { "Faderust Cable $i" }
             Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
         }

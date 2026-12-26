@@ -240,49 +240,88 @@ pub fn get_usb_cable(state: &AppState) -> cable::Status {
         .config
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .usb_cables;
+        .resolved_cables()
+        .len() as u8;
     cable::status(configured)
 }
 
 /// Turns Faderust's USB cable on or off and remembers the choice.
 pub fn set_usb_cable(enabled: bool, state: &AppState) -> Result<(), String> {
     // Starting the server can wait for a busy port: not under the lock.
-    let cables = state
+    let specs = state
         .config
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .usb_cables;
+        .cable_specs();
     if enabled {
-        cable::start(cable::clamp_count(cables))?;
+        cable::start_specs(specs)?;
     } else {
         cable::stop();
     }
     let config = {
         let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         config.usb_cable = enabled;
+        if enabled && config.cables.is_empty() {
+            config.cables = config.resolved_cables();
+            config.usb_cables = config.cables.len() as u8;
+        }
         config.clone()
     };
     config.save(&state.path).map_err(|e| e.to_string())
 }
 
-/// How many USB cables to offer; a running server restarts with the new number.
-pub fn set_usb_cable_count(count: u8, state: &AppState) -> Result<(), String> {
-    let count = cable::clamp_count(count);
-    let enabled = {
+/// Updates the configured virtual cable list (names, profiles, buffers,
+/// Direct mode), persists config, and restarts the USB/IP server if running.
+pub fn set_usb_cables(cables: Vec<crate::config::CableConfig>, state: &AppState) -> Result<(), String> {
+    let (enabled, specs) = {
         let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
-        config.usb_cables = count as u8;
-        config.usb_cable
+        let max = faderust_usbcable::device::MAX_CABLES;
+        let mut next: Vec<_> = cables
+            .into_iter()
+            .take(max)
+            .enumerate()
+            .map(|(i, mut c)| {
+                c.name = crate::config::CableConfig::normalize_name(&c.name, i);
+                c
+            })
+            .collect();
+        if next.is_empty() {
+            next.push(crate::config::CableConfig::starter_presets().remove(0));
+        }
+        config.usb_cables = next.len() as u8;
+        config.cables = next;
+        let specs = config.cable_specs();
+        config.save(&state.path).map_err(|e| e.to_string())?;
+        (config.usb_cable, specs)
     };
     if enabled {
         cable::stop();
-        cable::start(count)?;
+        cable::start_specs(specs)?;
     }
-    let config = state
+    let _ = send(state, Command::Reconfigure);
+    Ok(())
+}
+
+/// How many USB cables to offer; a running server restarts with the new number.
+pub fn set_usb_cable_count(count: u8, state: &AppState) -> Result<(), String> {
+    let count = cable::clamp_count(count);
+    let mut current = state
         .config
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    config.save(&state.path).map_err(|e| e.to_string())
+        .resolved_cables();
+    while current.len() < count {
+        let idx = current.len();
+        current.push(crate::config::CableConfig {
+            name: faderust_usbcable::device::product_name(idx),
+            profile: crate::config::CableProfile::Balanced,
+            buffer_ms: None,
+            resampler: None,
+            direct_mode: false,
+        });
+    }
+    current.truncate(count);
+    set_usb_cables(current, state)
 }
 
 /// One-time setup of the USB cable: installs usbip-win2 and the attach task.
@@ -550,6 +589,7 @@ pub fn initial_config() -> Config {
         presets: vec![],
         usb_cable: false,
         usb_cables: 1,
+        cables: Vec::new(),
         sounds: Vec::new(),
         record_dir: String::new(),
         record_format: Default::default(),
@@ -729,7 +769,7 @@ pub fn start(host: Arc<dyn Host>, dir: &Path) -> Arc<AppState> {
         }
     };
     if config.usb_cable {
-        if let Err(e) = cable::start(cable::clamp_count(config.usb_cables)) {
+        if let Err(e) = cable::start_specs(config.cable_specs()) {
             log::write(&format!("USB-Kabel: {e}"));
         }
     }
@@ -786,6 +826,7 @@ mod tests {
             presets: vec![],
             usb_cable: false,
             usb_cables: 1,
+            cables: Vec::new(),
             sounds: Vec::new(),
             record_dir: String::new(),
             record_format: Default::default(),

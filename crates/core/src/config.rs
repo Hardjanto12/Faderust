@@ -443,6 +443,233 @@ impl From<RecordFormat> for EngineRecordFormat {
     }
 }
 
+/// Performance / quality profile for a virtual USB audio cable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CableProfile {
+    /// Game: minimal ring buffer (4 ms) + fast low-latency resampler.
+    LowLatency,
+    /// Media / Voice: balanced ring buffer (10 ms) + standard resampler.
+    #[default]
+    Balanced,
+    /// Music / Hi-Res: generous ring buffer (20 ms) + 256-tap HQ Sinc resampler.
+    HiRes,
+    /// User-defined buffer and resampler settings.
+    Custom,
+}
+
+impl std::fmt::Display for CableProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LowLatency => f.write_str("Low Latency (Game)"),
+            Self::Balanced => f.write_str("Balanced (Media)"),
+            Self::HiRes => f.write_str("Hi-Res (Music)"),
+            Self::Custom => f.write_str("Custom"),
+        }
+    }
+}
+
+/// Per-lane resampler quality for a virtual cable input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResamplerQuality {
+    /// Low-latency polynomial (Cubic/Septic) even across sample-rate changes.
+    Fast,
+    /// Polynomial for same-rate drift, 256-tap Sinc for rate changes.
+    #[default]
+    Standard,
+    /// Full 256-tap Sinc everywhere.
+    HqSinc,
+}
+
+impl std::fmt::Display for ResamplerQuality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fast => f.write_str("Fast (Low Latency)"),
+            Self::Standard => f.write_str("Standard"),
+            Self::HqSinc => f.write_str("HQ Sinc (256-tap)"),
+        }
+    }
+}
+
+impl From<ResamplerQuality> for faderust_engine::ResamplerQuality {
+    fn from(q: ResamplerQuality) -> Self {
+        match q {
+            ResamplerQuality::Fast => Self::Fast,
+            ResamplerQuality::Standard => Self::Standard,
+            ResamplerQuality::HqSinc => Self::HqSinc,
+        }
+    }
+}
+
+/// Configuration for one UAC2 High-Speed virtual audio cable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CableConfig {
+    /// Custom cable name (normalized to start with `"Faderust "`, e.g. `"Faderust Music"`).
+    pub name: String,
+    #[serde(default)]
+    pub profile: CableProfile,
+    /// Custom target ring buffer in ms (used when `profile == Custom`).
+    #[serde(default)]
+    pub buffer_ms: Option<u16>,
+    /// Custom resampler quality (used when `profile == Custom`).
+    #[serde(default)]
+    pub resampler: Option<ResamplerQuality>,
+    /// Enables Smart Direct / Auto-Rate bit-perfect passthrough when routed solo
+    /// to a WASAPI Exclusive output (with 0 dB gain and bypassed FX).
+    #[serde(default)]
+    pub direct_mode: bool,
+}
+
+impl CableConfig {
+    /// Normalizes a user-entered cable name to start with `"Faderust "` and
+    /// strips parentheses so Windows endpoint parsing stays unambiguous.
+    pub fn normalize_name(raw: &str, index: usize) -> String {
+        let cleaned: String = raw
+            .chars()
+            .filter(|&c| c != '(' && c != ')')
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if cleaned.is_empty() {
+            return faderust_usbcable::device::product_name(index);
+        }
+        if cleaned.len() >= 9 && cleaned[..9].eq_ignore_ascii_case("faderust ") {
+            let suffix = cleaned[9..].trim();
+            if suffix.is_empty() {
+                faderust_usbcable::device::product_name(index)
+            } else {
+                format!("Faderust {suffix}")
+            }
+        } else if cleaned.eq_ignore_ascii_case("faderust") {
+            faderust_usbcable::device::product_name(index)
+        } else {
+            format!("Faderust {cleaned}")
+        }
+    }
+
+    pub fn effective_buffer_ms(&self) -> (u16, u16) {
+        let target = match self.profile {
+            CableProfile::LowLatency => 4,
+            CableProfile::Balanced => 10,
+            CableProfile::HiRes => 20,
+            CableProfile::Custom => self.buffer_ms.unwrap_or(10).clamp(2, 100),
+        };
+        let max = match self.profile {
+            CableProfile::LowLatency => 16,
+            CableProfile::Balanced => 40,
+            CableProfile::HiRes => 60,
+            CableProfile::Custom => (target.saturating_mul(3)).clamp(12, 200),
+        };
+        (target, max)
+    }
+
+    pub fn effective_resampler(&self) -> ResamplerQuality {
+        match self.profile {
+            CableProfile::LowLatency => ResamplerQuality::Fast,
+            CableProfile::Balanced => ResamplerQuality::Standard,
+            CableProfile::HiRes => ResamplerQuality::HqSinc,
+            CableProfile::Custom => self.resampler.unwrap_or(ResamplerQuality::Standard),
+        }
+    }
+
+    pub fn to_spec(&self, index: usize) -> faderust_usbcable::device::CableSpec {
+        let name = Self::normalize_name(&self.name, index);
+        let (target_ms, max_ms) = self.effective_buffer_ms();
+        faderust_usbcable::device::CableSpec::new(name, index, target_ms, max_ms)
+    }
+
+    /// Four starter presets for fresh virtual cable setups.
+    pub fn starter_presets() -> Vec<Self> {
+        vec![
+            Self {
+                name: "Faderust Game".into(),
+                profile: CableProfile::LowLatency,
+                buffer_ms: None,
+                resampler: None,
+                direct_mode: false,
+            },
+            Self {
+                name: "Faderust Music".into(),
+                profile: CableProfile::HiRes,
+                buffer_ms: None,
+                resampler: None,
+                direct_mode: true,
+            },
+            Self {
+                name: "Faderust Media".into(),
+                profile: CableProfile::Balanced,
+                buffer_ms: None,
+                resampler: None,
+                direct_mode: false,
+            },
+            Self {
+                name: "Faderust Voice".into(),
+                profile: CableProfile::Balanced,
+                buffer_ms: None,
+                resampler: None,
+                direct_mode: false,
+            },
+        ]
+    }
+}
+
+impl Config {
+    /// Returns the active list of virtual cable configurations.
+    /// - If `self.cables` is populated, returns a normalized copy (1..=MAX_CABLES).
+    /// - Otherwise, if legacy `usb_cables > 1` or `usb_cable` is already on,
+    ///   synthesizes legacy numbered cables so existing installs keep working.
+    /// - Otherwise returns the 4 starter presets (Game, Music, Media, Voice).
+    pub fn resolved_cables(&self) -> Vec<CableConfig> {
+        let max = faderust_usbcable::device::MAX_CABLES;
+        if !self.cables.is_empty() {
+            return self
+                .cables
+                .iter()
+                .take(max)
+                .enumerate()
+                .map(|(i, c)| {
+                    let mut c = c.clone();
+                    c.name = CableConfig::normalize_name(&c.name, i);
+                    c
+                })
+                .collect();
+        }
+        if self.usb_cable || self.usb_cables > 1 {
+            let count = (self.usb_cables as usize).clamp(1, max);
+            return (0..count)
+                .map(|i| CableConfig {
+                    name: faderust_usbcable::device::product_name(i),
+                    profile: CableProfile::Balanced,
+                    buffer_ms: None,
+                    resampler: None,
+                    direct_mode: false,
+                })
+                .collect();
+        }
+        CableConfig::starter_presets()
+    }
+
+    /// Converts [`Self::resolved_cables`] into USB/IP [`CableSpec`] descriptors.
+    pub fn cable_specs(&self) -> Vec<faderust_usbcable::device::CableSpec> {
+        self.resolved_cables()
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c.to_spec(i))
+            .collect()
+    }
+
+    /// Finds the configured cable matching an audio device name (e.g.
+    /// `"Microphone (Faderust Music)"`).
+    pub fn cable_for_device(&self, device_name: &str) -> Option<CableConfig> {
+        let tag = crate::names::own_cable(device_name)?;
+        self.resolved_cables()
+            .into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&tag))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
@@ -458,9 +685,14 @@ pub struct Config {
     /// Runs Faderust's own USB cable, see [`crate::cable`].
     #[serde(default)]
     pub usb_cable: bool,
-    /// How many USB cables it offers (1 to 4; 0 counts as 1).
+    /// Legacy count of USB cables (1 to 8; 0 counts as 1). Retained for
+    /// backwards compatibility with older config files.
     #[serde(default)]
     pub usb_cables: u8,
+    /// Configured virtual cables with custom names, latency/resampler profiles,
+    /// and optional Direct/Auto-Rate bit-perfect mode.
+    #[serde(default)]
+    pub cables: Vec<CableConfig>,
     /// Sounds of the soundboard, see [`faderust_engine::soundboard`].
     #[serde(default)]
     pub sounds: Vec<Sound>,
@@ -721,6 +953,7 @@ mod tests {
             presets: vec![],
             usb_cable: false,
             usb_cables: 1,
+            cables: Vec::new(),
             sounds: Vec::new(),
             record_dir: String::new(),
             record_format: RecordFormat::default(),

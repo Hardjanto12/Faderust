@@ -84,6 +84,12 @@ pub trait AudioBackend {
         error: ErrorCallback,
     ) -> Result<Self::Stream, BackendError>;
 
+    /// Whether the output device supports `format` in Exclusive Mode
+    /// (used by Smart Direct / Auto-Rate to switch DAC rates cleanly).
+    fn supports_exclusive_rate(&self, _id: &str, _format: StreamFormat) -> bool {
+        false
+    }
+
     /// Whether closing the output while it is silent frees it for something
     /// else, e.g. Bluetooth headphones switching to a phone. Reopening costs
     /// time, so wired devices are better kept open.

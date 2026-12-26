@@ -250,6 +250,18 @@ impl AudioBackend for CpalBackend {
         Ok(CpalStream::Device(stream))
     }
 
+    fn supports_exclusive_rate(&self, id: &str, format: StreamFormat) -> bool {
+        #[cfg(windows)]
+        {
+            crate::backend::wasapi_exclusive::supports_rate(id, format)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (id, format);
+            false
+        }
+    }
+
     fn releasable(&self, id: &str) -> bool {
         // Only Bluetooth gains from it. When Windows does not say, release:
         // a wired device only loses a moment.

@@ -326,6 +326,21 @@ pub fn device_format(id: &str) -> Result<StreamFormat, BackendError> {
     Ok(fmt)
 }
 
+/// Checks whether a device accepts `format` (e.g. 96/192/384 kHz) in WASAPI
+/// Exclusive Mode under any supported PCM/float encoding.
+pub fn supports_rate(id: &str, format: StreamFormat) -> bool {
+    let Ok(_com) = ComGuard::init() else {
+        return false;
+    };
+    let Ok(device) = resolve_device(id) else {
+        return false;
+    };
+    let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+        return false;
+    };
+    negotiate_format(&client, format).is_ok()
+}
+
 fn init_exclusive_client(
     device: &IMMDevice,
     format: StreamFormat,

@@ -241,6 +241,23 @@ impl InputFx {
         self.version.fetch_add(1, Ordering::Release);
     }
 
+    /// Returns true when all input effects are off/neutral (eligible for
+    /// bit-perfect Direct passthrough).
+    pub fn is_neutral(&self) -> bool {
+        let s = self.get();
+        !s.denoise
+            && s.low_cut_hz <= 0.0
+            && s.low_db.abs() < 1e-3
+            && s.mid_db.abs() < 1e-3
+            && s.high_db.abs() < 1e-3
+            && !s.gate
+            && !s.echo
+            && !s.comp
+            && !s.limiter
+            && !s.reverb
+            && s.pan.abs() < 1e-3
+    }
+
     pub fn get(&self) -> FxSettings {
         let r = Ordering::Relaxed;
         let f = |a: &AtomicU32| f32::from_bits(a.load(r));

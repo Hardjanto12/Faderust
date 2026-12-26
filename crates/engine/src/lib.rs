@@ -29,6 +29,7 @@ pub use engine::{
     OutputConfig, SlotState,
 };
 pub use fx::{FxSettings, InputFx};
+pub use lane::ResamplerQuality;
 pub use matrix::MixMatrix;
 pub use meter::PeakMeter;
 pub use output_fx::{EqBand, OutputFx, OutputFxChain, OutputFxSettings, EQ_BANDS};
