@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::audio::Command;
 use crate::config::{Config, InputEntry, OutputEntry};
-use crate::{audio, cable, log, remote, selftest, Host};
+use crate::{audio, cable, log, mobile, remote, selftest, Host};
 
 pub struct AppState {
     pub config: Arc<Mutex<Config>>,
@@ -348,6 +348,30 @@ pub fn repair_usb_cable(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+pub fn get_mobile_status(state: &AppState) -> mobile::MobileStatus {
+    mobile::status(&state.path)
+}
+
+pub fn set_mobile_remote(enabled: bool, state: &Arc<AppState>) -> Result<mobile::MobileStatus, String> {
+    if enabled {
+        mobile::start(Arc::clone(state))?;
+    } else {
+        mobile::stop();
+    }
+    let config = {
+        let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        config.mobile_remote = enabled;
+        config.clone()
+    };
+    config.save(&state.path).map_err(|e| e.to_string())?;
+    Ok(mobile::status(&state.path))
+}
+
+pub fn regenerate_mobile_token(state: &AppState) -> Result<mobile::MobileStatus, String> {
+    mobile::regenerate_token(&state.path).map_err(|e| e.to_string())?;
+    Ok(mobile::status(&state.path))
+}
+
 /// Removes usbip-win2 and the attach tasks again; turns the cable off first.
 pub fn remove_usb_cable(state: &AppState) -> Result<(), String> {
     cable::stop();
@@ -599,6 +623,7 @@ pub fn initial_config() -> Config {
         active_scene: None,
         default_scene: None,
         auto_switch_scenes: false,
+        mobile_remote: false,
     }
     .normalized()
 }
@@ -794,6 +819,16 @@ pub fn start(host: Arc<dyn Host>, dir: &Path) -> Arc<AppState> {
         token,
     });
     remote::spawn(Arc::clone(&state));
+    if state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mobile_remote
+    {
+        if let Err(e) = mobile::start(Arc::clone(&state)) {
+            log::write(&format!("Mobile Remote: {e}"));
+        }
+    }
     state
 }
 
@@ -836,6 +871,7 @@ mod tests {
             active_scene: None,
             default_scene: None,
             auto_switch_scenes: false,
+            mobile_remote: false,
         }
         .normalized()
     }

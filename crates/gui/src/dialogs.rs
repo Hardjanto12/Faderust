@@ -2982,11 +2982,28 @@ fn settings(app: &App) -> Element<'_, Message> {
                     faderust_core::config::ResamplerQuality::Standard,
                     faderust_core::config::ResamplerQuality::HqSinc,
                 ];
-                let top_row = row![
-                    check(u.running)
-                        .label(tr("Faderust Kabel verwenden"))
-                        .on_toggle(|v| edit(Edit::UsbEnable(v))),
-                    space().width(Length::Fill),
+                let top_row = check(u.running)
+                    .label(tr("Faderust Kabel verwenden"))
+                    .on_toggle(|v| edit(Edit::UsbEnable(v)));
+                col = col.push(top_row);
+
+                let mut primary_row = row![btn(
+                    if app.usb_busy {
+                        "Applying …"
+                    } else {
+                        "Apply Cables"
+                    },
+                    edit(Edit::CableApply),
+                    true,
+                )]
+                .spacing(8)
+                .align_y(Vertical::Center);
+                if cables.len() < 8 {
+                    primary_row = primary_row.push(btn("+ Cable", edit(Edit::CableAdd), false));
+                }
+                col = col.push(primary_row);
+
+                let maint_row = row![
                     btn(
                         if app.usb_busy {
                             "Arbeite …"
@@ -3000,24 +3017,10 @@ fn settings(app: &App) -> Element<'_, Message> {
                 ]
                 .spacing(8)
                 .align_y(Vertical::Center);
-                col = col.push(top_row);
-
-                let mut action_row = row![
-                    btn(
-                        if app.usb_busy { "Applying …" } else { "Apply Cables" },
-                        edit(Edit::CableApply),
-                        true,
-                    ),
-                ]
-                .spacing(8)
-                .align_y(Vertical::Center);
-                if cables.len() < 8 {
-                    action_row = action_row.push(btn("+ Cable", edit(Edit::CableAdd), false));
-                }
-                col = col.push(action_row);
+                col = col.push(maint_row);
 
                 col = col.push(hint(
-                    "UAC2 High-Speed (32-bit, 44.1–384 kHz). Rename cables freely (prefixed with 'Faderust '); click 'Apply Cables' to re-attach with new names or buffer profiles.",
+                    "UAC2 High-Speed (32-bit, 44.1–384 kHz). Names are prefixed with 'Faderust '; click Apply Cables after editing.",
                 ));
 
                 for (i, cable) in cables.iter().enumerate() {
@@ -3056,7 +3059,7 @@ fn settings(app: &App) -> Element<'_, Message> {
                         })
                         .width(Length::Fill),
                         check(cable.direct_mode)
-                            .label("Direct / Auto-Rate")
+                            .label("Direct")
                             .on_toggle(move |v| edit(Edit::CableDirect(i, v))),
                     ]
                     .spacing(10)
@@ -3071,20 +3074,33 @@ fn settings(app: &App) -> Element<'_, Message> {
                             .unwrap_or(faderust_core::config::ResamplerQuality::Standard);
                         item = item.push(
                             row![
-                                text("Buffer (ms):").size(12).color(muted_color()),
                                 pick_list([4u16, 8, 10, 15, 20, 30, 40], Some(buf), move |ms| {
                                     edit(Edit::CableBufferMs(i, ms))
-                                }),
-                                text("Resampler:").size(12).color(muted_color()),
+                                })
+                                .width(Length::Fixed(72.0)),
+                                text("ms").size(12).color(muted_color()),
                                 pick_list(resamplers, Some(res), move |q| {
                                     edit(Edit::CableResampler(i, q))
-                                }),
+                                })
+                                .width(Length::Fill),
                             ]
-                            .spacing(8)
+                            .spacing(6)
                             .align_y(Vertical::Center),
                         );
                     }
-                    col = col.push(item);
+                    let item_box = container(item)
+                        .padding(8)
+                        .width(Length::Fill)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(panel_2())),
+                            border: Border {
+                                color: border(),
+                                width: 1.0,
+                                radius: 6.0.into(),
+                            },
+                            ..container::Style::default()
+                        });
+                    col = col.push(item_box);
                 }
             }
             col.into()
@@ -3100,6 +3116,47 @@ fn settings(app: &App) -> Element<'_, Message> {
         ]
         .spacing(8),
     );
+    let mobile_card = {
+        let m = app.mobile.as_ref();
+        let running = m.is_some_and(|s| s.running);
+        let mut body = column![
+            check(running)
+                .label("Enable LAN Mobile Remote (Android / iOS)")
+                .on_toggle(|v| edit(Edit::MobileToggle(v))),
+            hint("Control volume, mute, A1/A2 routing, FX, and presets from your phone over Wi-Fi. Uses 0% CPU and 0 RAM when disabled."),
+        ]
+        .spacing(8);
+        if let Some(s) = m {
+            if s.running {
+                let qr_widget = crate::qr::view(&s.qr_url, 152.0);
+                let clients_label = if s.clients == 1 {
+                    "1 device connected".to_string()
+                } else {
+                    format!("{} devices connected", s.clients)
+                };
+                body = body.push(
+                    row![
+                        qr_widget,
+                        column![
+                            text(s.url.clone()).size(13).color(text_color()),
+                            text(clients_label).size(12).color(muted_color()),
+                            row![
+                                btn("Copy URL", edit(Edit::MobileCopyUrl), false),
+                                btn("Regenerate Token", edit(Edit::MobileRegen), false),
+                            ]
+                            .spacing(8),
+                            hint("Scan with your phone camera, then choose 'Add to Home Screen' for fullscreen app mode."),
+                        ]
+                        .spacing(8)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(12)
+                    .align_y(Vertical::Center),
+                );
+            }
+        }
+        card("Mobile Remote", body)
+    };
     let debug_card = {
         let mut c = column![
             check(app.prefs.debug)
@@ -3283,7 +3340,7 @@ fn settings(app: &App) -> Element<'_, Message> {
         .into(),
         2 => row![
             cards(1, vec![start_card, hide_card, help_card]),
-            cards(1, vec![audio_quality_card, test_card, debug_card]),
+            cards(1, vec![audio_quality_card, mobile_card, test_card, debug_card]),
         ]
         .spacing(12)
         .align_y(Vertical::Top)

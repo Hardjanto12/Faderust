@@ -6,6 +6,7 @@ pub mod audio;
 pub mod cable;
 pub mod config;
 pub mod log;
+pub mod mobile;
 pub mod names;
 pub mod proc;
 pub mod remote;

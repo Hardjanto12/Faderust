@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#111318">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest">
+<title>Faderust Remote</title>
+<style>
+  :root {
+    --bg: #111318;
+    --card: #1a1d24;
+    --card-2: #222630;
+    --border: #2c313d;
+    --text: #eef1f6;
+    --muted: #8b93a6;
+    --accent: #3b82f6;
+    --accent-dim: rgba(59,130,246,.2);
+    --ok: #22c55e;
+    --danger: #ef4444;
+    --warn: #f59e0b;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overscroll-behavior: none;
+  }
+  body { display: flex; flex-direction: column; }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    background: #14171e; flex-shrink: 0;
+  }
+  .brand { font-weight: 700; letter-spacing: .04em; font-size: 15px; }
+  .status { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+  .dot.on { background: var(--ok); }
+  main { flex: 1; overflow-y: auto; padding: 12px 12px 84px; }
+  .section-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--muted); margin: 12px 4px 8px; font-weight: 600;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 12px; margin-bottom: 10px;
+  }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge {
+    font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 6px;
+    background: var(--accent-dim); color: #93c5fd; flex-shrink: 0;
+  }
+  .badge.direct { background: rgba(34,197,94,.18); color: #86efac; }
+  .badge.rec { background: rgba(239,68,68,.2); color: #fca5a5; }
+  .db { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--muted); min-width: 52px; text-align: right; }
+  .meter {
+    height: 4px; background: #0e1015; border-radius: 2px;
+    overflow: hidden; margin: 8px 0 6px;
+  }
+  .meter > div {
+    height: 100%; width: 0%; background: linear-gradient(90deg, #22c55e, #eab308 80%, #ef4444);
+    transition: width 60ms linear;
+  }
+  input[type=range] {
+    width: 100%; height: 28px; margin: 2px 0;
+    -webkit-appearance: none; appearance: none; background: transparent;
+    touch-action: none;
+  }
+  input[type=range]::-webkit-slider-runnable-track {
+    height: 6px; border-radius: 3px; background: #2b3040;
+  }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 24px; height: 24px; border-radius: 50%;
+    background: #eef1f6; margin-top: -9px;
+    box-shadow: 0 1px 4px rgba(0,0,0,.5);
+  }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  button.pill {
+    border: 1px solid var(--border); background: var(--card-2); color: var(--muted);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600;
+    cursor: pointer; min-width: 40px;
+  }
+  button.pill.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.pill.mute.on { background: var(--danger); border-color: var(--danger); color: #fff; }
+  button.pill.rec.on { background: var(--danger); border-color: var(--danger); color: #fff; }
+  button.pill.preset { width: 100%; text-align: left; padding: 12px 14px; font-size: 14px; color: var(--text); }
+  button.pill.preset.on { background: var(--accent-dim); border-color: var(--accent); color: #93c5fd; }
+  nav {
+    position: fixed; bottom: 0; left: 0; right: 0;
+    display: flex; background: #14171e; border-top: 1px solid var(--border);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  nav button {
+    flex: 1; padding: 12px 8px; background: none; border: none;
+    color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  nav button.active { color: var(--accent); }
+  .hidden { display: none !important; }
+  .empty { text-align: center; color: var(--muted); padding: 32px 16px; font-size: 13px; }
+  .auth-box { max-width: 320px; margin: 40px auto; text-align: center; }
+  .auth-box input {
+    width: 100%; padding: 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--card-2); color: var(--text); margin: 12px 0; font-size: 13px;
+  }
+  .btn-primary {
+    width: 100%; padding: 10px; border: none; border-radius: 8px;
+    background: var(--accent); color: #fff; font-weight: 600; font-size: 14px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">FADERUST REMOTE</div>
+  <div class="status"><span id="dot" class="dot"></span><span id="statusText">Connecting…</span></div>
+</header>
+
+<main id="authView" class="hidden">
+  <div class="card auth-box">
+    <div style="font-weight:700;font-size:15px;">Pair Device</div>
+    <p style="color:var(--muted);font-size:12px;">Scan the QR code in Faderust Settings, or paste the access token below.</p>
+    <input id="tokenInput" type="password" placeholder="64-character token">
+    <button class="btn-primary" id="tokenSaveBtn">Connect</button>
+  </div>
+</main>
+
+<main id="appView" class="hidden">
+  <section id="tabMixer"></section>
+  <section id="tabFx" class="hidden"></section>
+  <section id="tabScenes" class="hidden"></section>
+</main>
+
+<nav id="navBar" class="hidden">
+  <button data-tab="mixer" class="active">Mixer</button>
+  <button data-tab="fx">FX</button>
+  <button data-tab="scenes">Scenes</button>
+</nav>
+
+<script>
+(() => {
+  const hash = location.hash || "";
+  const m = hash.match(/token=([0-9a-fA-F]{64})/);
+  if (m) {
+    localStorage.setItem("faderust_token", m[1]);
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+  let token = localStorage.getItem("faderust_token") || "";
+  let ws = null;
+  let state = null;
+  let tab = "mixer";
+  let retryMs = 500;
+  let dragging = new Set();
+  let lastSend = {};
+
+  const $ = (id) => document.getElementById(id);
+  const dot = $("dot");
+  const statusText = $("statusText");
+
+  function setStatus(on, txt) {
+    dot.classList.toggle("on", on);
+    statusText.textContent = txt;
+  }
+
+  function showAuth() {
+    $("authView").classList.remove("hidden");
+    $("appView").classList.add("hidden");
+    $("navBar").classList.add("hidden");
+  }
+  function showApp() {
+    $("authView").classList.add("hidden");
+    $("appView").classList.remove("hidden");
+    $("navBar").classList.remove("hidden");
+  }
+
+  $("tokenSaveBtn").onclick = () => {
+    const t = $("tokenInput").value.trim();
+    if (t.length === 64) {
+      token = t;
+      localStorage.setItem("faderust_token", t);
+      connect();
+    }
+  };
+
+  document.querySelectorAll("nav button").forEach((b) => {
+    b.onclick = () => {
+      tab = b.dataset.tab;
+      document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("active", x === b));
+      $("tabMixer").classList.toggle("hidden", tab !== "mixer");
+      $("tabFx").classList.toggle("hidden", tab !== "fx");
+      $("tabScenes").classList.toggle("hidden", tab !== "scenes");
+      if (state) render();
+    };
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    send({ type: "pauseMeters", paused: document.hidden });
+  });
+
+  function send(obj) {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  }
+
+  function sendThrottled(key, obj, ms = 33) {
+    const now = performance.now();
+    if (!lastSend[key] || now - lastSend[key] >= ms) {
+      lastSend[key] = now;
+      send(obj);
+    }
+  }
+
+  function dbLabel(db) {
+    if (db <= -59.5) return "-∞ dB";
+    return (db >= 0 ? "+" : "") + db.toFixed(1) + " dB";
+  }
+
+  function meterPct(db) {
+    if (db <= -60) return 0;
+    return Math.min(100, Math.max(0, ((db + 60) / 60) * 100));
+  }
+
+  function connect() {
+    if (!token) { showAuth(); setStatus(false, "Token needed"); return; }
+    if (ws) { try { ws.close(); } catch {} }
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    setStatus(false, "Connecting…");
+    ws = new WebSocket(`${proto}//${location.host}/`);
+    ws.onopen = () => {
+      retryMs = 500;
+      send({ type: "hello", token });
+      if (document.hidden) send({ type: "pauseMeters", paused: true });
+    };
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "state") {
+        state = msg.data || msg;
+        setStatus(true, "Connected");
+        showApp();
+        render();
+      } else if (msg.type === "meters") {
+        updateMeters(msg.inputs || [], msg.outputs || []);
+      } else if (msg.type === "error") {
+        setStatus(false, msg.message || "Error");
+      }
+    };
+    ws.onclose = (ev) => {
+      setStatus(false, "Disconnected");
+      if (ev.code === 4401) {
+        localStorage.removeItem("faderust_token");
+        token = "";
+        showAuth();
+        return;
+      }
+      setTimeout(connect, retryMs);
+      retryMs = Math.min(5000, retryMs * 1.5);
+    };
+  }
+
+  function updateMeters(ins, outs) {
+    ins.forEach((db, i) => {
+      const el = document.getElementById(`im-${i}`);
+      if (el) el.style.width = meterPct(db) + "%";
+    });
+    outs.forEach((db, o) => {
+      const el = document.getElementById(`om-${o}`);
+      if (el) el.style.width = meterPct(db) + "%";
+    });
+  }
+
+  function renderMixer() {
+    const el = $("tabMixer");
+    if (!state) { el.innerHTML = `<div class="empty">Waiting for mixer state…</div>`; return; }
+    let html = `<div class="section-title">Outputs</div>`;
+    state.outputs.forEach((out, o) => {
+      const badge = out.directRate
+        ? `<span class="badge direct">DIRECT ${out.directRate % 1000 === 0 ? out.directRate/1000 : (out.directRate/1000).toFixed(1)} kHz</span>`
+        : (out.exclusive ? `<span class="badge">EXCL</span>` : "");
+      const recBadge = out.recording ? `<span class="badge rec">REC</span>` : "";
+      html += `
+        <div class="card">
+          <div class="row">
+            <div class="name">A${o+1} · ${esc(out.label)}</div>
+            <div class="row" style="gap:4px">${badge}${recBadge}<span class="db" id="odb-${o}">${dbLabel(out.db)}</span></div>
+          </div>
+          <div class="meter"><div id="om-${o}"></div></div>
+          <input type="range" min="-60" max="12" step="0.5" value="${out.db}" data-kind="out" data-i="${o}">
+          <div class="pills">
+            <button class="pill mute ${out.muted ? "on" : ""}" data-act="omute" data-i="${o}">Mute</button>
+            <button class="pill rec ${out.recording ? "on" : ""}" data-act="orec" data-i="${o}">${out.recording ? "Stop REC" : "REC"}</button>
+          </div>
+        </div>`;
+    });
+
+    html += `<div class="section-title">Inputs</div>`;
+    state.inputs.forEach((inp, i) => {
+      const routes = state.outputs.map((_, o) => {
+        const g = (state.gains[i] && state.gains[i][o]) || { db: 0, muted: true };
+        return `<button class="pill ${g.muted ? "" : "on"}" data-act="route" data-i="${i}" data-o="${o}">A${o+1}</button>`;
+      }).join("");
+      const maxDb = inp.stripDb;
+      html += `
+        <div class="card">
+          <div class="row">
+            <div class="name">${esc(inp.label)}</div>
+            <span class="db" id="idb-${i}">${dbLabel(maxDb)}</span>
+          </div>
+          <div class="meter"><div id="im-${i}"></div></div>
+          <input type="range" min="-60" max="12" step="0.5" value="${maxDb}" data-kind="in" data-i="${i}">
+          <div class="pills">
+            <button class="pill mute ${inp.muted ? "on" : ""}" data-act="imute" data-i="${i}">Mute</button>
+            ${routes}
+          </div>
+        </div>`;
+    });
+    el.innerHTML = html;
+
+    el.querySelectorAll("input[type=range]").forEach((rng) => {
+      const kind = rng.dataset.kind;
+      const idx = Number(rng.dataset.i);
+      const key = `${kind}-${idx}`;
+      let prev = Number(rng.value);
+      rng.onpointerdown = () => dragging.add(key);
+      rng.onpointerup = rng.onpointercancel = () => dragging.delete(key);
+      rng.oninput = () => {
+        const v = Number(rng.value);
+        if (kind === "out") {
+          const l = document.getElementById(`odb-${idx}`);
+          if (l) l.textContent = dbLabel(v);
+          sendThrottled(key, { type: "setMasterGain", output: idx, db: v });
+        } else {
+          const l = document.getElementById(`idb-${idx}`);
+          if (l) l.textContent = dbLabel(v);
+          const delta = v - prev;
+          prev = v;
+          if (Math.abs(delta) >= 0.01) {
+            sendThrottled(key, { type: "addStripGain", input: idx, delta });
+          }
+        }
+      };
+    });
+
+    el.querySelectorAll("button[data-act]").forEach((b) => {
+      b.onclick = () => {
+        const i = Number(b.dataset.i);
+        const o = Number(b.dataset.o);
+        const act = b.dataset.act;
+        if (act === "omute") send({ type: "setMasterMuted", output: i, muted: !state.outputs[i].muted });
+        else if (act === "imute") send({ type: "setInputMuted", input: i, muted: !state.inputs[i].muted });
+        else if (act === "route") send({ type: "toggleMuted", input: i, output: o });
+        else if (act === "orec") send({ type: "toggleRecording", output: i });
+      };
+    });
+  }
+
+  function renderFx() {
+    const el = $("tabFx");
+    if (!state) return;
+    let html = `<div class="section-title">Input Effects</div>`;
+    state.inputs.forEach((inp, i) => {
+      const fx = inp.fx || {};
+      const items = [
+        ["denoise", "Denoise"], ["gate", "Gate"], ["comp", "Comp"],
+        ["limiter", "Limiter"], ["reverb", "Reverb"], ["echo", "Echo"]
+      ];
+      html += `<div class="card"><div class="name">${esc(inp.label)}</div><div class="pills">` +
+        items.map(([k, label]) =>
+          `<button class="pill ${fx[k] ? "on" : ""}" data-fx="in" data-i="${i}" data-k="${k}">${label}</button>`
+        ).join("") + `</div></div>`;
+    });
+    html += `<div class="section-title">Output Effects</div>`;
+    state.outputs.forEach((out, o) => {
+      const fx = out.fx || {};
+      html += `<div class="card"><div class="name">A${o+1} · ${esc(out.label)}</div><div class="pills">
+        <button class="pill ${fx.eq ? "on" : ""}" data-fx="out" data-i="${o}" data-k="eq">6-Band EQ</button>
+        <button class="pill ${fx.limiter ? "on" : ""}" data-fx="out" data-i="${o}" data-k="limiter">Limiter</button>
+      </div></div>`;
+    });
+    el.innerHTML = html;
+    el.querySelectorAll("button[data-fx]").forEach((b) => {
+      b.onclick = () => {
+        const i = Number(b.dataset.i);
+        const k = b.dataset.k;
+        if (b.dataset.fx === "in") send({ type: "toggleInputFx", input: i, effect: k });
+        else send({ type: "toggleOutputFx", output: i, effect: k });
+      };
+    });
+  }
+
+  function renderScenes() {
+    const el = $("tabScenes");
+    if (!state || !state.presets || !state.presets.length) {
+      el.innerHTML = `<div class="empty">No presets saved yet. Create presets in Faderust desktop.</div>`;
+      return;
+    }
+    el.innerHTML = `<div class="section-title">Presets &amp; Scenes</div><div class="pills">` +
+      state.presets.map((p) =>
+        `<button class="pill preset ${state.activePreset === p ? "on" : ""}" data-preset="${esc(p)}">${esc(p)}</button>`
+      ).join("") + `</div>`;
+    el.querySelectorAll("button[data-preset]").forEach((b) => {
+      b.onclick = () => send({ type: "loadPreset", name: b.dataset.preset });
+    });
+  }
+
+  function render() {
+    if (dragging.size > 0 && tab === "mixer") return;
+    if (tab === "mixer") renderMixer();
+    else if (tab === "fx") renderFx();
+    else renderScenes();
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  }
+
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+  connect();
+})();
+</script>
+</body>
+</html>

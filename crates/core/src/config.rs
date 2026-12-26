@@ -461,9 +461,9 @@ pub enum CableProfile {
 impl std::fmt::Display for CableProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::LowLatency => f.write_str("Low Latency (Game)"),
-            Self::Balanced => f.write_str("Balanced (Media)"),
-            Self::HiRes => f.write_str("Hi-Res (Music)"),
+            Self::LowLatency => f.write_str("Low Latency"),
+            Self::Balanced => f.write_str("Balanced"),
+            Self::HiRes => f.write_str("Hi-Res"),
             Self::Custom => f.write_str("Custom"),
         }
     }
@@ -485,9 +485,9 @@ pub enum ResamplerQuality {
 impl std::fmt::Display for ResamplerQuality {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Fast => f.write_str("Fast (Low Latency)"),
+            Self::Fast => f.write_str("Fast"),
             Self::Standard => f.write_str("Standard"),
-            Self::HqSinc => f.write_str("HQ Sinc (256-tap)"),
+            Self::HqSinc => f.write_str("HQ Sinc"),
         }
     }
 }
@@ -720,6 +720,9 @@ pub struct Config {
     /// Automatically switch scenes based on `Preset::auto_triggers`.
     #[serde(default)]
     pub auto_switch_scenes: bool,
+    /// Enable the ultra-lightweight LAN Mobile Web Remote (PWA + WebSocket on port 47812).
+    #[serde(default)]
+    pub mobile_remote: bool,
 }
 
 /// One button of the soundboard.
@@ -963,6 +966,7 @@ mod tests {
             active_scene: None,
             default_scene: None,
             auto_switch_scenes: false,
+            mobile_remote: false,
         }
         .normalized()
     }

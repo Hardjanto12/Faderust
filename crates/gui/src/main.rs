@@ -20,6 +20,7 @@ mod icons;
 mod media;
 mod osd;
 mod picker;
+mod qr;
 mod scale;
 mod shell;
 mod style;
@@ -491,6 +492,7 @@ pub struct App {
     reshaped: bool,
     pub usb: Option<cable::Status>,
     pub usb_busy: bool,
+    pub mobile: Option<faderust_core::mobile::MobileStatus>,
     last_usb: Instant,
     /// Inputs of the configuration, for "is this program an input".
     pub input_devices: Vec<String>,
@@ -639,6 +641,9 @@ pub enum Edit {
     CableBufferMs(usize, u16),
     CableResampler(usize, faderust_core::config::ResamplerQuality),
     CableApply,
+    MobileToggle(bool),
+    MobileRegen,
+    MobileCopyUrl,
     NetPair,
     NetPairStop,
     NetUnpair(String),
@@ -856,6 +861,7 @@ pub enum Loaded {
     Apps(Result<Apps, String>),
     Devices(Result<Devices, String>),
     Usb(cable::Status),
+    Mobile(faderust_core::mobile::MobileStatus),
     Log(String),
     /// The whole log file, on its way to the clipboard.
     LogAll(String),
@@ -1619,6 +1625,14 @@ impl App {
         )
     }
 
+    fn load_mobile(&self) -> Task<Message> {
+        let core = Arc::clone(&self.core);
+        blocking(
+            move || faderust_core::get_mobile_status(&core),
+            |s| Message::Loaded(Loaded::Mobile(s)),
+        )
+    }
+
     fn load_log(&self) -> Task<Message> {
         blocking(
             || faderust_core::log::tail(150),
@@ -1656,7 +1670,12 @@ impl App {
                 Task::batch([self.load_apps(), self.load_windows(), self.load_devices()])
             }
             Some(Dialog::Settings) => {
-                Task::batch([self.load_devices(), self.load_usb(), self.load_deck()])
+                Task::batch([
+                    self.load_devices(),
+                    self.load_usb(),
+                    self.load_mobile(),
+                    self.load_deck(),
+                ])
             }
             Some(Dialog::Log) => self.load_log(),
             Some(Dialog::Selftest) => {
@@ -1844,6 +1863,7 @@ impl App {
                 self.dialog_error = e
             }
             Loaded::Usb(s) => self.usb = Some(s),
+            Loaded::Mobile(s) => self.mobile = Some(s),
             Loaded::Log(t) => {
                 self.log_view = iced::widget::text_editor::Content::with_text(&t);
                 self.log_text = Some(t);
@@ -2083,6 +2103,7 @@ impl App {
             reshaped: false,
             usb: None,
             usb_busy: false,
+            mobile: None,
             last_usb: Instant::now(),
             input_devices: vec![],
             dialog_error: String::new(),
@@ -3138,7 +3159,7 @@ impl App {
                     && self.last_usb.elapsed() >= Duration::from_secs(2)
                 {
                     self.last_usb = Instant::now();
-                    let t = Task::batch([self.load_usb(), self.load_deck()]);
+                    let t = Task::batch([self.load_usb(), self.load_mobile(), self.load_deck()]);
                     self.jobs.push(t);
                 }
                 let t = now.duration_since(self.started).as_secs_f32();
@@ -3640,6 +3661,32 @@ impl App {
                         move || faderust_core::set_usb_cables(cables, &core),
                         |r| Message::Loaded(Loaded::Done(Then::Usb, r)),
                     ));
+                }
+            }
+            Edit::MobileToggle(on) => {
+                let core = Arc::clone(&self.core);
+                self.jobs.push(blocking(
+                    move || faderust_core::set_mobile_remote(on, &core),
+                    |r| match r {
+                        Ok(s) => Message::Loaded(Loaded::Mobile(s)),
+                        Err(e) => Message::Loaded(Loaded::Done(Then::Usb, Err(e))),
+                    },
+                ));
+            }
+            Edit::MobileRegen => {
+                let core = Arc::clone(&self.core);
+                self.jobs.push(blocking(
+                    move || faderust_core::regenerate_mobile_token(&core),
+                    |r| match r {
+                        Ok(s) => Message::Loaded(Loaded::Mobile(s)),
+                        Err(e) => Message::Loaded(Loaded::Done(Then::Usb, Err(e))),
+                    },
+                ));
+            }
+            Edit::MobileCopyUrl => {
+                if let Some(m) = &self.mobile {
+                    self.jobs.push(iced::clipboard::write(m.url.clone()));
+                    self.say("info", "Mobile Remote URL copied".into());
                 }
             }
             Edit::NetPair => {

@@ -763,6 +763,7 @@ mod tests {
             active_scene: None,
             default_scene: None,
             auto_switch_scenes: false,
+            mobile_remote: false,
         }
         .normalized();
         let json = serde_json::to_value(Push::State(&State::of(&config))).unwrap();
